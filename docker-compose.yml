@@ -1,0 +1,25 @@
+# Day 1 基础设施：PostgreSQL 16 + pgvector
+# 首次启动时自动执行 backend/db/init.sql 建表（仅数据卷为空时触发）
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: sbom-pg
+    ports:
+      # 宿主 5432 已被本机 postgresql-x64-18 服务占用，改用 5433
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: sbom_triage
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d sbom_triage"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  pgdata:

@@ -1,0 +1,52 @@
+-- SBOM Triage FDE 数据库初始化脚本
+-- 由 docker-entrypoint-initdb.d 在数据卷首次初始化时自动执行
+
+-- 启用 pgvector 向量扩展
+CREATE EXTENSION IF NOT EXISTS vector;
+
+-- 合规规范父块表：保存解析出的章节/表格级完整内容（父文档块）
+CREATE TABLE IF NOT EXISTS compliance_parents (
+    id            SERIAL PRIMARY KEY,
+    doc_name      TEXT NOT NULL,                -- 来源 PDF 文件名
+    section_title TEXT,                         -- 章节标题（可为空）
+    content_md    TEXT NOT NULL,                -- 父块完整 Markdown 内容
+    is_table      BOOLEAN DEFAULT FALSE,        -- 是否为表格块
+    page_num      INT NOT NULL,                 -- 所在页码（1 起）
+    bbox          JSONB NOT NULL,               -- 页面坐标包围盒
+    created_at    TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 合规规范子块表：父块切分后的检索粒度 chunk，带向量列
+CREATE TABLE IF NOT EXISTS compliance_children (
+    id         SERIAL PRIMARY KEY,
+    parent_id  INT NOT NULL REFERENCES compliance_parents(id) ON DELETE CASCADE,
+    chunk_text TEXT NOT NULL,                   -- 子块文本
+    page_num   INT NOT NULL,
+    bbox       JSONB NOT NULL,
+    -- 向量维度默认 1024（如 bge-m3）；若改用 OpenAI text-embedding-3-small 等模型可改为 1536
+    embedding  vector(1024),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 子块向量 HNSW 索引（余弦距离）
+CREATE INDEX IF NOT EXISTS idx_compliance_children_embedding_hnsw
+    ON compliance_children USING hnsw (embedding vector_cosine_ops);
+
+-- SBOM 漏洞扫描结果表
+CREATE TABLE IF NOT EXISTS sbom_vulns (
+    id                SERIAL PRIMARY KEY,
+    scan_id           TEXT NOT NULL,            -- 一次扫描的批次标识
+    cve_id            TEXT NOT NULL,            -- 漏洞编号（CVE/GHSA 等）
+    pkg_name          TEXT NOT NULL,            -- 组件名
+    installed_version TEXT NOT NULL,            -- 当前安装版本
+    fixed_version     TEXT,                     -- 修复版本（可能为空）
+    severity          TEXT NOT NULL,            -- 严重级别
+    pkg_path          TEXT,                     -- 组件引入路径
+    dep_scope         TEXT,                     -- 依赖范围（direct/transitive/dev 等）
+    raw_json          JSONB NOT NULL,           -- 扫描器原始 JSON
+    created_at        TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 常用查询的 B-Tree 索引
+CREATE INDEX IF NOT EXISTS idx_sbom_vulns_cve_id ON sbom_vulns (cve_id);
+CREATE INDEX IF NOT EXISTS idx_sbom_vulns_scan_id ON sbom_vulns (scan_id);
