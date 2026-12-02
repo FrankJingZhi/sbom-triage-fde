@@ -6,9 +6,14 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.165.0",
+    "numpy>=2.4.6",
+    "openai>=3.62.0",
+    "pdfplumber>=0.11.11",
     "pgvector>=0.5.1",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.3",
+    "pymupdf>=2.2",
+    "rapidocr-onnxruntime>=1.4.4",
     "reportlab>=5.1.2",
     "sqlalchemy>=2.1.9",
     "uvicorn[standard]>=0.55.0",
