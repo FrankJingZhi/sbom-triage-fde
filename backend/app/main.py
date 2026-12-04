@@ -4,12 +4,26 @@
     uvicorn app.main:app --reload
 """
 
-from fastapi import FastAPI, HTTPException
-from sqlalchemy import text
+from pathlib import Path
 
-from app.db.session import engine
+from dotenv import load_dotenv
+
+# --- 环境引导：兼容从仓库根目录或 backend 目录启动，加载根目录与 backend 的 .env ---
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _env_path in (_REPO_ROOT / ".env", _REPO_ROOT / "backend" / ".env"):
+    if _env_path.is_file():
+        load_dotenv(_env_path, encoding="utf-8", override=False)
+
+from fastapi import FastAPI, HTTPException  # noqa: E402
+from sqlalchemy import text  # noqa: E402
+
+from app.api.triage import router as triage_router  # noqa: E402
+from app.db.session import engine  # noqa: E402
 
 app = FastAPI(title="SBOM Triage FDE API")
+
+# Day 3：SSE 流式研判接口
+app.include_router(triage_router)
 
 
 @app.get("/health")

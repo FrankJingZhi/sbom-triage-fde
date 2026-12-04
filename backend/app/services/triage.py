@@ -1,0 +1,326 @@
+"""SSE 流式研判服务：漏洞定位 + 合规向量检索 + LLM 流式生成。
+
+架构红线（与既有 Embedding 封装保持一致）：
+  - 查询向量复用 app.services.embedding.EmbeddingClient（BAAI/bge-m3，
+    请求体不传 dimensions，本地校验 len(vec) == 1024，BadRequestError 快速失败）；
+  - SQL 全部参数绑定，向量检索使用 CAST(:qvec AS vector(1024))，禁止嵌套子查询；
+  - 子块召回后按 parent_id 聚合去重（同一父块保留最高 similarity），
+    回查 compliance_parents 取完整 content_md / 页码 / 来源文档名 / 归一化 bbox。
+
+SSE 帧顺序：meta -> citations -> delta* -> (error) -> done。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+
+from openai import AsyncOpenAI
+from sqlalchemy import bindparam, text
+from sqlalchemy.orm import Session
+
+from app.db.session import SessionLocal
+from app.services.embedding import EMBEDDING_DIMENSIONS, get_embedding_client
+
+# --- dep_scope 对应的降噪提示（meta 帧 denoise_hint 字段） ------------------
+_DENOISE_HINTS: dict[str, str] = {
+    "dev_only": "非运行态依赖（dev_only），可结合策略评估降级或豁免",
+    "runtime_direct": "运行态直接依赖，暴露面最大，建议优先处置",
+    "runtime_transitive": "运行态传递依赖，需结合引入链路与可达性评估实际暴露面",
+}
+_DEFAULT_DENOISE_HINT = "依赖范围未知，建议人工复核引入链路后再定级"
+
+# dep_scope 的中文描述（拼装检索 Query 用）
+_SCOPE_DESC: dict[str, str] = {
+    "dev_only": "仅开发依赖",
+    "runtime_direct": "运行态直接依赖",
+    "runtime_transitive": "运行态传递依赖",
+}
+
+# --- SQL：列名与 backend/db/init.sql 严格一致，全部参数绑定 -----------------
+FETCH_VULN_BY_ID_SQL = text(
+    """
+    SELECT id, scan_id, cve_id, pkg_name, installed_version, fixed_version,
+           severity, pkg_path, dep_scope
+    FROM sbom_vulns
+    WHERE id = :vuln_id AND scan_id = :scan_id
+    """
+)
+
+FETCH_VULN_BY_CVE_SQL = text(
+    """
+    SELECT id, scan_id, cve_id, pkg_name, installed_version, fixed_version,
+           severity, pkg_path, dep_scope
+    FROM sbom_vulns
+    WHERE scan_id = :scan_id AND cve_id = :cve_id
+    ORDER BY id
+    LIMIT 1
+    """
+)
+
+# 子块向量检索：余弦距离升序，similarity = 1 - 距离；禁止嵌套子查询
+SEARCH_CHILDREN_SQL = text(
+    """
+    SELECT parent_id,
+           1 - (embedding <=> CAST(:qvec AS vector(1024))) AS similarity
+    FROM compliance_children
+    WHERE embedding IS NOT NULL
+    ORDER BY embedding <=> CAST(:qvec AS vector(1024)) ASC
+    LIMIT :top_k
+    """
+)
+
+# 父块回查：expanding 绑定参数，避免 SQL 拼接
+FETCH_PARENTS_SQL = text(
+    """
+    SELECT id, doc_name, section_title, content_md, is_table, page_num, bbox
+    FROM compliance_parents
+    WHERE id IN :parent_ids
+    """
+).bindparams(bindparam("parent_ids", expanding=True))
+
+# 单个父块 content_md 进入 Prompt 的最大字符数（控制上下文规模）
+_PROMPT_CONTENT_LIMIT = 2500
+# citations 帧中 content_md 预览长度
+_PREVIEW_LIMIT = 200
+
+
+def fetch_vuln(
+    db: Session, scan_id: str, cve_id: str | None, vuln_id: int | None
+) -> dict[str, Any] | None:
+    """在 sbom_vulns 中定位漏洞：vuln_id 优先，否则按 cve_id 取最早一条。"""
+    if vuln_id is not None:
+        row = db.execute(
+            FETCH_VULN_BY_ID_SQL, {"vuln_id": vuln_id, "scan_id": scan_id}
+        ).mappings().first()
+    else:
+        row = db.execute(
+            FETCH_VULN_BY_CVE_SQL, {"scan_id": scan_id, "cve_id": cve_id}
+        ).mappings().first()
+    return dict(row) if row is not None else None
+
+
+def build_query(vuln: dict[str, Any]) -> str:
+    """拼装中文/双语合规检索 Query：覆盖修复 SLA 周期与开源组件处置规则。"""
+    scope = vuln.get("dep_scope") or ""
+    scope_desc = _SCOPE_DESC.get(scope, "依赖范围未知")
+    fixed = vuln.get("fixed_version") or "暂无官方修复版本"
+    return (
+        f"漏洞修复 SLA 时限与开源组件处置规则：{vuln['cve_id']}，"
+        f"组件 {vuln['pkg_name']} 当前版本 {vuln['installed_version']}，"
+        f"严重级别 {vuln['severity']}，{scope_desc}，修复版本 {fixed}。"
+        f"Vulnerability remediation SLA deadline and open source component "
+        f"handling policy: severity {vuln['severity']}, {scope} dependency, "
+        f"upgrade {vuln['pkg_name']} to fixed version {fixed}."
+    )
+
+
+def _vector_literal(vector: list[float]) -> str:
+    """1024 维向量 -> pgvector 文本字面量 '[v0,v1,...]'（保留完整精度）。"""
+    return "[" + ",".join(repr(float(v)) for v in vector) + "]"
+
+
+def retrieve_citations(query_vec: list[float], top_k: int) -> list[dict[str, Any]]:
+    """子块向量检索 + 父块聚合去重 + 回查完整父块内容。
+
+    同一 parent_id 保留最高 similarity；结果按 similarity 降序。
+    本函数为同步阻塞实现，调用方需放入线程池执行。
+    """
+    with SessionLocal() as session:
+        rows = session.execute(
+            SEARCH_CHILDREN_SQL,
+            {"qvec": _vector_literal(query_vec), "top_k": top_k},
+        ).mappings().all()
+        # 按 parent_id 聚合：同一父块保留最高 similarity
+        best_similarity: dict[int, float] = {}
+        for row in rows:
+            parent_id = int(row["parent_id"])
+            similarity = float(row["similarity"])
+            if parent_id not in best_similarity or similarity > best_similarity[parent_id]:
+                best_similarity[parent_id] = similarity
+        if not best_similarity:
+            return []
+        parents = session.execute(
+            FETCH_PARENTS_SQL, {"parent_ids": list(best_similarity)}
+        ).mappings().all()
+
+    citations: list[dict[str, Any]] = []
+    for parent in parents:
+        content_md = parent["content_md"]
+        citations.append(
+            {
+                "parent_id": parent["id"],
+                "doc_name": parent["doc_name"],
+                "section_title": parent["section_title"],
+                "page_num": parent["page_num"],
+                "bbox": parent["bbox"],
+                "is_table": parent["is_table"],
+                "similarity": round(best_similarity[parent["id"]], 6),
+                "content_md": content_md,
+                "content_preview": content_md[:_PREVIEW_LIMIT],
+            }
+        )
+    citations.sort(key=lambda c: c["similarity"], reverse=True)
+    return citations
+
+
+def _sse_frame(event: str, payload: dict[str, Any]) -> str:
+    """标准 SSE 帧：event: <name>\ndata: <utf8 json>\n\n。"""
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _safe_error_message(exc: Exception) -> str:
+    """脱敏错误信息：遮蔽密钥、限长，绝不输出裸栈。"""
+    message = f"{type(exc).__name__}: {exc}"
+    for env_name in ("LLM_API_KEY", "EMBEDDING_API_KEY"):
+        secret = os.getenv(env_name, "")
+        if secret and secret in message:
+            message = message.replace(secret, "***")
+    return message[:300]
+
+
+def _build_messages(vuln: dict[str, Any], citations: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """构造 LLM 研判 Prompt：漏洞信息 + 编号合规条款 + 结构化输出要求。"""
+    scope = vuln.get("dep_scope") or "unknown"
+    clauses: list[str] = []
+    for i, citation in enumerate(citations, start=1):
+        content = citation["content_md"]
+        if len(content) > _PROMPT_CONTENT_LIMIT:
+            content = content[:_PROMPT_CONTENT_LIMIT] + "\n...(内容截断)"
+        section = citation.get("section_title") or "未命名章节"
+        clauses.append(
+            f"[{i}] 来源：{citation['doc_name']} 第 {citation['page_num']} 页"
+            f"（{section}）\n{content}"
+        )
+    clauses_text = "\n\n".join(clauses) if clauses else "（未召回合规条款）"
+    system_prompt = (
+        "你是企业开源合规与安全研判助手。只依据提供的合规条款与漏洞信息作答，"
+        "不得编造条款内容；条款未覆盖的部分明确说明依据不足。全程使用简体中文。"
+    )
+    user_prompt = f"""【漏洞信息】
+- 编号：{vuln['cve_id']}
+- 组件：{vuln['pkg_name']}
+- 当前版本：{vuln['installed_version']}
+- 修复版本：{vuln.get('fixed_version') or '暂无'}
+- 严重级别：{vuln['severity']}
+- 依赖范围：{scope}（{_SCOPE_DESC.get(scope, '未知')}）
+- 引入路径：{vuln.get('pkg_path') or '报告未提供'}
+
+【召回合规条款】
+{clauses_text}
+
+【输出要求】请输出结构化研判，包含以下小节：
+1. 风险定级：结合严重级别与依赖范围给出最终风险等级及理由；
+2. 降噪/豁免判断：若依赖范围为 dev_only，依据条款判断是否可降级或豁免，并说明条件；非 dev_only 则说明为何不可豁免；
+3. SLA 修复时限：依据条款给出该等级对应的修复周期（引用具体条款编号）；
+4. 具体升级动作：给出组件升级目标版本与操作建议（无修复版本时给出缓解措施）；
+5. 引用出处：所有结论用 [n] 标注对应条款编号，并列出来源文档与页码。"""
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+async def stream_triage(vuln: dict[str, Any], top_k: int) -> AsyncIterator[str]:
+    """SSE 生成器：meta -> citations -> delta* -> (error) -> done。
+
+    任何中途异常都转为 error 帧后优雅结束，不泄露密钥或裸栈。
+    """
+    started = time.perf_counter()
+    model = os.getenv("LLM_MODEL", "")
+    citation_count = 0
+
+    # 1. meta：漏洞详情 + 降噪提示
+    scope = vuln.get("dep_scope") or ""
+    yield _sse_frame(
+        "meta",
+        {
+            "id": vuln["id"],
+            "scan_id": vuln["scan_id"],
+            "cve_id": vuln["cve_id"],
+            "pkg_name": vuln["pkg_name"],
+            "installed_version": vuln["installed_version"],
+            "fixed_version": vuln.get("fixed_version"),
+            "severity": vuln["severity"],
+            "dep_scope": vuln.get("dep_scope"),
+            "denoise_hint": _DENOISE_HINTS.get(scope, _DEFAULT_DENOISE_HINT),
+        },
+    )
+
+    # 2. 合规向量检索：Embedding 与 SQL 均为同步实现，放入线程池避免阻塞事件循环
+    citations: list[dict[str, Any]] = []
+    try:
+        query = build_query(vuln)
+        client = get_embedding_client()
+        query_vec = await asyncio.to_thread(client.embed_query, query)
+        # 本地维度断言：与 compliance_children.embedding vector(1024) 严格一致
+        assert len(query_vec) == EMBEDDING_DIMENSIONS, (
+            f"查询向量维度异常：期望 {EMBEDDING_DIMENSIONS}，实际 {len(query_vec)}"
+        )
+        citations = await asyncio.to_thread(retrieve_citations, query_vec, top_k)
+        citation_count = len(citations)
+    except Exception as exc:
+        yield _sse_frame("error", {"message": f"合规检索失败：{_safe_error_message(exc)}"})
+        yield _sse_frame(
+            "done",
+            {
+                "citation_count": citation_count,
+                "model": model,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            },
+        )
+        return
+
+    # citations：去重后的父块证据列表（只推预览，完整内容留给 LLM Prompt）
+    yield _sse_frame(
+        "citations",
+        {
+            "citations": [
+                {key: value for key, value in c.items() if key != "content_md"}
+                for c in citations
+            ]
+        },
+    )
+
+    # 3. delta：AsyncOpenAI 流式生成，逐 chunk 推送
+    api_key = os.getenv("LLM_API_KEY", "")
+    base_url = os.getenv("LLM_BASE_URL") or None
+    if not api_key or not model:
+        yield _sse_frame("error", {"message": "缺少 LLM_API_KEY 或 LLM_MODEL 环境变量"})
+    else:
+        try:
+            async with AsyncOpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=120.0,
+                max_retries=0,
+            ) as llm:
+                stream = await llm.chat.completions.create(
+                    model=model,
+                    messages=_build_messages(vuln, citations),
+                    stream=True,
+                    temperature=0.2,
+                )
+                async for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    content = getattr(delta, "content", None) if delta else None
+                    if content:
+                        yield _sse_frame("delta", {"content": content})
+        except Exception as exc:
+            yield _sse_frame("error", {"message": f"LLM 流式生成失败：{_safe_error_message(exc)}"})
+
+    # 4. done：收尾统计
+    yield _sse_frame(
+        "done",
+        {
+            "citation_count": citation_count,
+            "model": model,
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        },
+    )
