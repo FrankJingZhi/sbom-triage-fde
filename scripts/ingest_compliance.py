@@ -10,6 +10,10 @@ Embedding 后写入 compliance_parents / compliance_children。
     backend/.venv/Scripts/python.exe scripts/ingest_compliance.py   (Windows)
     backend/.venv/bin/python scripts/ingest_compliance.py          (Linux/macOS)
 
+可选参数：
+    --pdf PATH             仅入库指定 PDF（默认扫描 data/compliance/*.pdf）
+    --no-header-inherit    关闭跨页续表表头自动继承（Before 复现丢表头故障用）
+
 环境变量：
     EMBEDDING_API_KEY / EMBEDDING_BASE_URL / EMBEDDING_MODEL  向量化接口配置
     DATABASE_URL  可选，覆盖默认数据库连接串（见 app/core/config.py）
@@ -20,6 +24,7 @@ Sanity Check：PDF 数量为 0、任一文档父/子块为 0、总父/子块为 
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -133,8 +138,28 @@ def ingest_document(parsed: ParsedDocument, vectors: list[list[float]]) -> tuple
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="合规 PDF 解析 + 父子块向量入库（幂等）")
+    ap.add_argument(
+        "--pdf",
+        type=Path,
+        default=None,
+        help="仅入库指定 PDF 文件（默认扫描 data/compliance/ 下所有 .pdf）",
+    )
+    ap.add_argument(
+        "--no-header-inherit",
+        action="store_true",
+        help="关闭跨页续表表头自动继承（Before 复现版）；缺省开启继承（After 修复版）",
+    )
+    args = ap.parse_args()
+
     # 入口 Sanity Check：目录内必须存在 PDF
-    pdf_files = sorted(DATA_DIR.glob("*.pdf"))
+    if args.pdf is not None:
+        single = args.pdf if args.pdf.is_absolute() else REPO_ROOT / args.pdf
+        if not single.is_file():
+            raise SystemExit(f"[FATAL] 指定的 PDF 不存在：{single}")
+        pdf_files = [single]
+    else:
+        pdf_files = sorted(DATA_DIR.glob("*.pdf"))
     if not pdf_files:
         raise SystemExit(f"[FATAL] {DATA_DIR} 下未找到任何 .pdf 文件，终止入库")
 
@@ -146,7 +171,10 @@ def main() -> None:
     print(f"发现 {len(pdf_files)} 份合规 PDF，模型={client.model}，维度={client.dimensions}")
 
     for pdf_path in pdf_files:
-        parsed = parse_compliance_pdf(str(pdf_path))
+        parsed = parse_compliance_pdf(
+            str(pdf_path),
+            inherit_cross_page_header=not args.no_header_inherit,
+        )
         # 单文档 Sanity Check：父/子块任一为 0 视为解析失败
         if not parsed.parents or not parsed.children:
             raise RuntimeError(

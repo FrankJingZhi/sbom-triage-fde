@@ -18,3 +18,8 @@ dependencies = [
     "sqlalchemy>=2.1.9",
     "uvicorn[standard]>=0.55.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

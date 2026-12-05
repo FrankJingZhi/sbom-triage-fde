@@ -30,8 +30,9 @@ CHILD_MIN_CHARS = 250         # 子块字符数下限
 CHILD_MAX_CHARS = 400         # 子块字符数上限（不超过则整体保留）
 CHILD_TARGET_CHARS = 350      # 文本子块目标窗口（落在 250~400 区间中部）
 CHILD_OVERLAP_CHARS = 50      # 相邻文本子块重叠字符数
-_TABLE_CONT_TOP_RATIO = 0.2   # 跨页续表应位于新页顶部 20% 区域内
-_TABLE_CONT_BOTTOM_RATIO = 0.12  # 上一页表格须延伸到页底 12% 区域内才视为跨页
+_HEADER_INHERIT_PREV_BOTTOM_RATIO = 0.72  # 上一页表格底边贴底判定（归一化）
+_HEADER_INHERIT_CURR_TOP_RATIO = 0.28     # 当前页表格顶边贴顶判定（归一化）
+_HEADER_DUP_OVERLAP_RATIO = 0.8           # 表头重合率 >=80% 判定为 PDF 自带重复表头
 
 # 编号式标题（如 "1. Purpose" / "2.1 Clock semantics"）
 _HEADING_RE = re.compile(r"^\d{1,2}(?:\.\d{1,2})*[\.、]?\s+\S")
@@ -77,12 +78,13 @@ class ParsedDocument:
 
 @dataclass
 class _TableState:
-    """上一页末尾表格的状态，用于跨页表头补全。"""
+    """上一页末尾表格的状态（prev_table_state），用于跨页表头自动继承。"""
 
-    header: list[str]    # 清洗后的表头单元格
-    ncols: int           # 列数
-    bottom: float        # 表格底边（PDF pt，左上角原点）
-    page_height: float   # 上一页页高
+    page_num: int        # 表格所在页码（1 起）
+    headers: list[str]   # 清洗后的语义表头单元格（续表时透传真实表头）
+    col_count: int       # 列数
+    bottom_ratio: float  # 表格底边 / 页高，归一化 [0, 1]
+    interrupted: bool = False  # 表格之后出现新的大标题，视为续表被打断
 
 
 # --- 坐标与文本工具 ------------------------------------------------------
@@ -101,6 +103,16 @@ def _clean_cell(value: object) -> str:
     """表格单元格清洗：压缩空白、转义竖线，避免破坏 Markdown 表格结构。"""
     text = "" if value is None else str(value)
     return re.sub(r"\s+", " ", text).replace("|", "\\|").strip()
+
+
+def _header_overlap_ratio(curr_header: list[str], prev_headers: list[str]) -> float:
+    """当前页首行与上一页表头清洗去空格后的逐位重合率（表头幂等防重）。"""
+    if not prev_headers:
+        return 0.0
+    curr = [re.sub(r"\s+", "", c) for c in curr_header]
+    prev = [re.sub(r"\s+", "", h) for h in prev_headers]
+    matches = sum(1 for a, b in zip(curr, prev) if a and a == b)
+    return matches / len(prev)
 
 
 def _table_to_markdown(rows: list[list]) -> str:
@@ -160,7 +172,11 @@ def _is_page_furniture(line: dict, page_height: float) -> bool:
 # --- 文本页解析 ----------------------------------------------------------
 
 def _parse_text_page(
-    page: pdfplumber.page.Page, page_num: int, prev_state: _TableState | None
+    page: pdfplumber.page.Page,
+    page_num: int,
+    prev_state: _TableState | None,
+    inherit_cross_page_header: bool = True,
+    doc_name: str = "",
 ) -> tuple[list[ParentBlock], _TableState | None]:
     """解析原生文本页：表格转 Markdown（跨页补表头），其余按语义段落聚合。"""
     width, height = float(page.width), float(page.height)
@@ -192,6 +208,7 @@ def _parse_text_page(
     section: str | None = None
     para_lines: list[dict] = []
     first_table_seen = False
+    heading_before_table = False
     new_state: _TableState | None = None
 
     def flush_paragraph() -> None:
@@ -218,6 +235,12 @@ def _parse_text_page(
                 # 标题不单独成块，作为后续段落/表格的 section_title
                 flush_paragraph()
                 section = line["text"].strip()
+                if not first_table_seen:
+                    # 当前页首个表格之前出现新大标题：不满足续表条件 a
+                    heading_before_table = True
+                elif new_state is not None:
+                    # 本页表格之后出现新大标题：打断后续页的续表继承
+                    new_state.interrupted = True
                 continue
             if para_lines and line["top"] - para_lines[-1]["bottom"] > gap_threshold:
                 flush_paragraph()
@@ -230,17 +253,36 @@ def _parse_text_page(
             if not rows:
                 continue
             header = [_clean_cell(c) for c in rows[0]]
-            # 跨页续表判定：上页末尾表格贴底 + 本页首个表格贴顶 + 列数一致 + 表头未重复
-            is_continuation = (
-                prev_state is not None
+            # 跨页表头自动继承：仅在 a/b/c 三条件同时满足时触发
+            is_continuation = False
+            if (
+                inherit_cross_page_header
+                and prev_state is not None
                 and not first_table_seen
-                and len(header) == prev_state.ncols
-                and table.bbox[1] <= height * _TABLE_CONT_TOP_RATIO
-                and prev_state.bottom >= prev_state.page_height * (1 - _TABLE_CONT_BOTTOM_RATIO)
-                and header != prev_state.header
-            )
+            ):
+                # a) 页码连续 + 当前页第一个表格 + 未被新大标题打断 +
+                #    上一页表格贴底（bottom_ratio>=0.72）或当前页表格贴顶（top_ratio<=0.28）
+                position_ok = (
+                    prev_state.page_num == page_num - 1
+                    and not prev_state.interrupted
+                    and not heading_before_table
+                    and (
+                        prev_state.bottom_ratio >= _HEADER_INHERIT_PREV_BOTTOM_RATIO
+                        or table.bbox[1] / height <= _HEADER_INHERIT_CURR_TOP_RATIO
+                    )
+                )
+                # b) 列数严格相等
+                if position_ok and len(header) == prev_state.col_count:
+                    # c) 表头幂等防重：重合率 >=80% 判定为 PDF 自带重复表头，跳过拼接
+                    overlap = _header_overlap_ratio(header, prev_state.headers)
+                    if overlap < _HEADER_DUP_OVERLAP_RATIO:
+                        is_continuation = True
+                        print(
+                            f"[HeaderInherited] doc={doc_name} "
+                            f"page={page_num} cols={len(header)}"
+                        )
             first_table_seen = True
-            md_rows = [prev_state.header] + rows if is_continuation else rows
+            md_rows = [prev_state.headers] + rows if is_continuation else rows
             md = _table_to_markdown(md_rows)
             if md:
                 parents.append(
@@ -253,8 +295,13 @@ def _parse_text_page(
                     )
                 )
             # 续表本页无真实表头时，语义表头沿用上一页，保证多级跨页连续传递
-            state_header = prev_state.header if is_continuation else header
-            new_state = _TableState(state_header, len(header), float(table.bbox[3]), height)
+            state_headers = prev_state.headers if is_continuation else header
+            new_state = _TableState(
+                page_num,
+                state_headers,
+                len(header),
+                float(table.bbox[3]) / height,
+            )
 
     flush_paragraph()
     return parents, new_state
@@ -453,11 +500,15 @@ def _split_children(parent: ParentBlock) -> list[str]:
 
 # --- 对外入口 ------------------------------------------------------------
 
-def parse_compliance_pdf(file_path: str) -> ParsedDocument:
+def parse_compliance_pdf(
+    file_path: str, inherit_cross_page_header: bool = True
+) -> ParsedDocument:
     """解析合规 PDF：逐页提取表格/段落，扫描件自动 OCR 兜底，产出父子块。
 
     Args:
         file_path: PDF 文件路径。
+        inherit_cross_page_header: 跨页续表是否自动继承上一页表头
+            （默认 True；传 False 可复现"跨页丢表头"故障，用于 Before/After 对比）。
 
     Returns:
         ParsedDocument：父块保留完整表格/语义段落；子块已按 250~400 字符
@@ -488,7 +539,13 @@ def parse_compliance_pdf(file_path: str) -> ParsedDocument:
                 ocr_pages.append(page_num)
                 prev_state = None
             else:
-                page_parents, prev_state = _parse_text_page(page, page_num, prev_state)
+                page_parents, prev_state = _parse_text_page(
+                    page,
+                    page_num,
+                    prev_state,
+                    inherit_cross_page_header=inherit_cross_page_header,
+                    doc_name=path.name,
+                )
             parents.extend(page_parents)
 
     if fitz_doc is not None:
