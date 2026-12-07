@@ -75,6 +75,8 @@ export interface TriageStreamPayload {
   cve_id?: string;
   vuln_id?: number;
   top_k?: number;
+  /** 人工追问（可选）：后端优先围绕该问题作答 */
+  question?: string;
 }
 
 /** 左栏当前激活的溯源定位；nonce 用于同页重复点击时重放聚焦动效 */

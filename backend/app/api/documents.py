@@ -46,7 +46,7 @@ def _resolve_document(doc_name: str) -> Path:
     raise HTTPException(status_code=404, detail=f"文档不存在：{doc_name}")
 
 
-@router.get("/{doc_name}")
+@router.api_route("/{doc_name}", methods=["GET", "HEAD"])
 def get_document(doc_name: str) -> FileResponse:
     """按文件名返回合规 PDF（只读）。"""
     path = _resolve_document(doc_name)

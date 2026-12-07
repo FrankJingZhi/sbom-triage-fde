@@ -30,7 +30,7 @@ def triage_stream(req: TriageRequest, db: Session = Depends(get_db)) -> Streamin
             ),
         )
     return StreamingResponse(
-        stream_triage(vuln, req.top_k),
+        stream_triage(vuln, req.top_k, req.question),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

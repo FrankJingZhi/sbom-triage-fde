@@ -35,6 +35,13 @@ export default function App() {
     setTriageRequest({ vuln: selectedVuln, nonce: nonceRef.current });
   }, [selectedVuln]);
 
+  // 手动提问：以选中/当前研判漏洞为上下文，携带 question 发起 SSE
+  const handleManualSend = useCallback((vuln: VulnItem, question: string) => {
+    setSelectedVuln(vuln);
+    nonceRef.current += 1;
+    setTriageRequest({ vuln, nonce: nonceRef.current, question });
+  }, []);
+
   return (
     <div className="flex h-screen flex-col bg-slate-100 text-slate-900">
       <header className="flex h-11 shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-4">
@@ -58,8 +65,10 @@ export default function App() {
         <section className="min-w-0 flex-1">
           <TriagePanel
             request={triageRequest}
+            selectedVuln={selectedVuln}
             activeIndex={activeSource?.index ?? null}
             onCitationClick={handleCitationClick}
+            onManualSend={handleManualSend}
             onRerun={handleRerun}
           />
         </section>

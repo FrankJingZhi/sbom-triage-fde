@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from openai import AsyncOpenAI
+from openai.types.chat import ChatCompletionMessageParam
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
@@ -104,12 +105,12 @@ def fetch_vuln(
     return dict(row) if row is not None else None
 
 
-def build_query(vuln: dict[str, Any]) -> str:
+def build_query(vuln: dict[str, Any], question: str | None = None) -> str:
     """拼装中文/双语合规检索 Query：覆盖修复 SLA 周期与开源组件处置规则。"""
     scope = vuln.get("dep_scope") or ""
     scope_desc = _SCOPE_DESC.get(scope, "依赖范围未知")
     fixed = vuln.get("fixed_version") or "暂无官方修复版本"
-    return (
+    query = (
         f"漏洞修复 SLA 时限与开源组件处置规则：{vuln['cve_id']}，"
         f"组件 {vuln['pkg_name']} 当前版本 {vuln['installed_version']}，"
         f"严重级别 {vuln['severity']}，{scope_desc}，修复版本 {fixed}。"
@@ -117,6 +118,9 @@ def build_query(vuln: dict[str, Any]) -> str:
         f"handling policy: severity {vuln['severity']}, {scope} dependency, "
         f"upgrade {vuln['pkg_name']} to fixed version {fixed}."
     )
+    if question and question.strip():
+        query += " 人工追问：" + question.strip()
+    return query
 
 
 def _vector_literal(vector: list[float]) -> str:
@@ -186,7 +190,11 @@ def _safe_error_message(exc: Exception) -> str:
     return message[:300]
 
 
-def _build_messages(vuln: dict[str, Any], citations: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _build_messages(
+    vuln: dict[str, Any],
+    citations: list[dict[str, Any]],
+    question: str | None = None,
+) -> list[ChatCompletionMessageParam]:
     """构造 LLM 研判 Prompt：漏洞信息 + 编号合规条款 + 结构化输出要求。"""
     scope = vuln.get("dep_scope") or "unknown"
     clauses: list[str] = []
@@ -222,13 +230,22 @@ def _build_messages(vuln: dict[str, Any], citations: list[dict[str, Any]]) -> li
 3. SLA 修复时限：依据条款给出该等级对应的修复周期（引用具体条款编号）；
 4. 具体升级动作：给出组件升级目标版本与操作建议（无修复版本时给出缓解措施）；
 5. 引用出处：所有结论用 [n] 标注对应条款编号，并列出来源文档与页码。"""
+    if question and question.strip():
+        user_prompt += (
+            "\n\n【人工追问】\n"
+            + question.strip()
+            + "\n请优先围绕人工追问作答（其余小节可精简），结论仍须用 [n] 标注条款依据；"
+            "条款未覆盖时明确说明依据不足。"
+        )
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
 
 
-async def stream_triage(vuln: dict[str, Any], top_k: int) -> AsyncIterator[str]:
+async def stream_triage(
+    vuln: dict[str, Any], top_k: int, question: str | None = None
+) -> AsyncIterator[str]:
     """SSE 生成器：meta -> citations -> delta* -> (error) -> done。
 
     任何中途异常都转为 error 帧后优雅结束，不泄露密钥或裸栈。
@@ -257,7 +274,7 @@ async def stream_triage(vuln: dict[str, Any], top_k: int) -> AsyncIterator[str]:
     # 2. 合规向量检索：Embedding 与 SQL 均为同步实现，放入线程池避免阻塞事件循环
     citations: list[dict[str, Any]] = []
     try:
-        query = build_query(vuln)
+        query = build_query(vuln, question)
         client = get_embedding_client()
         query_vec = await asyncio.to_thread(client.embed_query, query)
         # 本地维度断言：与 compliance_children.embedding vector(1024) 严格一致
@@ -304,7 +321,7 @@ async def stream_triage(vuln: dict[str, Any], top_k: int) -> AsyncIterator[str]:
             ) as llm:
                 stream = await llm.chat.completions.create(
                     model=model,
-                    messages=_build_messages(vuln, citations),
+                        messages=_build_messages(vuln, citations, question),
                     stream=True,
                     temperature=0.2,
                 )

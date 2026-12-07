@@ -16,6 +16,11 @@ class TriageRequest(BaseModel):
     cve_id: str | None = Field(default=None, description="漏洞编号（CVE/GHSA 等）")
     vuln_id: int | None = Field(default=None, ge=1, description="sbom_vulns 主键")
     top_k: int = Field(default=5, ge=1, le=20, description="合规子块召回数量")
+    question: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="人工追问（可选）：提供时优先围绕该问题作答，仍须定位到具体漏洞",
+    )
 
     @model_validator(mode="after")
     def _require_locator(self) -> "TriageRequest":
