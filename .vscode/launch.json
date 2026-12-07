@@ -7,12 +7,25 @@
       "request": "launch",
       "program": "${workspaceFolder}/scripts/ingest_compliance.py",
       "cwd": "${workspaceFolder}",
-      "python": "${workspaceFolder}/backend/.venv/Scripts/python.exe",
+      "python": "${workspaceFolder}/backend/.venv/bin/python",
       "envFile": "${workspaceFolder}/.env",
       "env": {
         "PYTHONPATH": "${workspaceFolder}/backend",
         "PYTHONUTF8": "1"
       },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Debug FastAPI",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["app.main:app", "--port", "8000"],
+      "cwd": "${workspaceFolder}/backend",
+      "python": "${workspaceFolder}/backend/.venv/bin/python",
+      "envFile": "${workspaceFolder}/.env",
+      "env": { "PYTHONUTF8": "1" },
       "console": "integratedTerminal",
       "justMyCode": true
     }

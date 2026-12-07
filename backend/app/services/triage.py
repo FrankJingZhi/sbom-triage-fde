@@ -165,6 +165,9 @@ def retrieve_citations(query_vec: list[float], top_k: int) -> list[dict[str, Any
             }
         )
     citations.sort(key=lambda c: c["similarity"], reverse=True)
+    # Day 5：index 与 LLM Prompt 中 [n] 角标编号严格一致（同一列表顺序，从 1 起）
+    for index, citation in enumerate(citations, start=1):
+        citation["index"] = index
     return citations
 
 

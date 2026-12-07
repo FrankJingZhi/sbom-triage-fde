@@ -1,0 +1,9 @@
+{
+  "name": "sbom-triage-fde",
+  "private": true,
+  "scripts": {
+    "dev:backend": "uv --project backend run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "test:backend": "uv --project backend run pytest -v -s"
+  }
+}

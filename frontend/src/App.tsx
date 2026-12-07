@@ -1,0 +1,69 @@
+import { useCallback, useRef, useState } from 'react';
+import PdfPanel from './components/PdfPanel';
+import TriagePanel, { type TriageRequest } from './components/TriagePanel';
+import VulnPanel from './components/VulnPanel';
+import { API_BASE_URL } from './api/client';
+import type { ActiveSource, Citation, VulnItem } from './types/triage';
+
+export default function App() {
+  const [selectedVuln, setSelectedVuln] = useState<VulnItem | null>(null);
+  const [triageRequest, setTriageRequest] = useState<TriageRequest | null>(null);
+  const [activeSource, setActiveSource] = useState<ActiveSource | null>(null);
+  const nonceRef = useRef(0);
+
+  // 角标/溯源标签点击：切换文档 + 跳页 + 高亮；同页重复点击靠 nonce 重放聚焦动效
+  const handleCitationClick = useCallback((citation: Citation) => {
+    nonceRef.current += 1;
+    setActiveSource({
+      index: citation.index,
+      doc_name: citation.doc_name,
+      page_num: citation.page_num,
+      bbox: citation.bbox,
+      nonce: nonceRef.current,
+    });
+  }, []);
+
+  const handleTriage = useCallback((vuln: VulnItem) => {
+    setSelectedVuln(vuln);
+    nonceRef.current += 1;
+    setTriageRequest({ vuln, nonce: nonceRef.current });
+  }, []);
+
+  const handleRerun = useCallback(() => {
+    if (!selectedVuln) return;
+    nonceRef.current += 1;
+    setTriageRequest({ vuln: selectedVuln, nonce: nonceRef.current });
+  }, [selectedVuln]);
+
+  return (
+    <div className="flex h-screen flex-col bg-slate-100 text-slate-900">
+      <header className="flex h-11 shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-4">
+        <h1 className="text-sm font-bold tracking-tight">SBOM 合规研判工作台</h1>
+        <span className="text-[11px] text-slate-400">
+          漏洞去噪 · 依赖传染路径 · SSE 流式研判 · PDF 溯源高亮
+        </span>
+        <span className="ml-auto font-mono text-[10px] text-slate-300">{API_BASE_URL}</span>
+      </header>
+      <main className="flex min-h-0 flex-1">
+        <section className="w-[38%] min-w-0 border-r border-slate-200">
+          <PdfPanel source={activeSource} />
+        </section>
+        <section className="w-[30%] min-w-0 border-r border-slate-200">
+          <VulnPanel
+            selectedId={selectedVuln?.id ?? null}
+            onSelect={setSelectedVuln}
+            onTriage={handleTriage}
+          />
+        </section>
+        <section className="min-w-0 flex-1">
+          <TriagePanel
+            request={triageRequest}
+            activeIndex={activeSource?.index ?? null}
+            onCitationClick={handleCitationClick}
+            onRerun={handleRerun}
+          />
+        </section>
+      </main>
+    </div>
+  );
+}
