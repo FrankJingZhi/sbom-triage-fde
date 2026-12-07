@@ -1,0 +1,113 @@
+"""Day 6：Instructor 结构化研判服务（强校验输出 VulnTriageResult）。
+
+架构约定（与既有 triage.py / embedding.py 保持一致）：
+  - LLM 网关走 OpenAI 兼容接口，配置来自项目根目录 .env：
+    LLM_API_KEY / LLM_BASE_URL / LLM_MODEL；
+  - instructor.from_openai(..., mode=instructor.Mode.JSON)：部分国产/中转
+    模型不支持 strict tool calling，JSON mode 兼容性最好；
+  - 输出必须通过 app.schemas.triage.VulnTriageResult 全部硬校验
+    （CVE 格式 / 溯源父块非空 / upgrade 必带版本），校验失败由
+    Instructor 自动携带错误信息重试，最多 max_retries 次。
+
+烟雾验证（仓库根目录）：
+    backend/.venv/Scripts/python.exe backend/app/services/structured_triage.py   (Windows Git Bash)
+    backend/.venv/bin/python backend/app/services/structured_triage.py           (Linux/macOS)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import instructor
+from openai import OpenAI
+
+# --- 路径引导：支持直接以脚本方式运行（python backend/app/services/...） -----
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.schemas.triage import VulnTriageResult  # noqa: E402
+
+_SYSTEM_PROMPT = (
+    "你是企业开源合规与安全研判助手。只依据提供的漏洞信息与合规条款作答，"
+    "不得编造条款或版本号。输出 JSON 对象，字段要求：\n"
+    "- cve_id：漏洞编号，必须与输入一致，格式 CVE-YYYY-NNNN（大写）；\n"
+    "- pkg_name：组件名；\n"
+    "- action：只能是 upgrade / exempt_vex / manual_review 之一；\n"
+    "- recommended_version：action=upgrade 时必须给出明确的目标版本号；\n"
+    "- confidence：0 到 1 之间的置信度；\n"
+    "- rationale：简体中文研判依据，至少 10 个字符，引用条款时说明 parent_id；\n"
+    "- source_parent_ids：本次研判实际引用的合规父块 ID 列表（正整数，"
+    "绝不能为空列表），取自输入的合规条款 parent_id。"
+)
+
+
+def _build_client() -> instructor.Instructor:
+    """按 .env 中的 OpenAI 兼容网关配置构造 Instructor 客户端（JSON mode）。"""
+    api_key = os.getenv("LLM_API_KEY", "")
+    base_url = os.getenv("LLM_BASE_URL") or None
+    if not api_key:
+        raise RuntimeError("缺少 LLM_API_KEY 环境变量（请检查项目根目录 .env）")
+    return instructor.from_openai(
+        OpenAI(api_key=api_key, base_url=base_url, timeout=120.0, max_retries=0),
+        mode=instructor.Mode.JSON,
+    )
+
+
+def run_structured_triage(
+    vuln_context: str, compliance_context: str, max_retries: int = 2
+) -> VulnTriageResult:
+    """调用 LLM 网关做结构化研判，返回通过全部硬校验的 VulnTriageResult。
+
+    校验失败（非法 CVE / 空溯源 / upgrade 缺版本等）时，Instructor 会把
+    pydantic 错误回传给模型自动修正，最多重试 max_retries 次后抛出异常。
+    """
+    model = os.getenv("LLM_MODEL", "")
+    if not model:
+        raise RuntimeError("缺少 LLM_MODEL 环境变量（请检查项目根目录 .env）")
+    client = _build_client()
+    user_prompt = (
+        f"【漏洞信息】\n{vuln_context}\n\n"
+        f"【合规条款（含 parent_id）】\n{compliance_context}\n\n"
+        "请输出结构化研判 JSON。source_parent_ids 只能取上文出现过的 parent_id。"
+    )
+    return client.chat.completions.create(
+        model=model,
+        response_model=VulnTriageResult,
+        max_retries=max_retries,
+        temperature=0.2,
+        messages=[
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    )
+
+
+if __name__ == "__main__":
+    # 显式 UTF-8 输出，避免 Windows 控制台 GBK 编码报错
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+    # CLI 入口统一加载项目根目录 .env（不覆盖已导出的环境变量）
+    from dotenv import load_dotenv
+
+    load_dotenv(BACKEND_DIR.parent / ".env", encoding="utf-8", override=False)
+
+    # 公开模拟数据：lodash 命令注入漏洞（CVE-2021-23337），无任何敏感信息
+    _demo_vuln = (
+        "CVE-2021-23337：npm 组件 lodash 4.17.20 存在命令注入漏洞"
+        "（template 函数），官方修复版本 4.17.21，严重级别 HIGH，"
+        "依赖范围 runtime_direct。"
+    )
+    _demo_compliance = (
+        "parent_id=1《开源组件安全处置规范》第 3.2 节：HIGH 及以上级别漏洞"
+        "须在 7 个自然日内升级至官方修复版本；存在官方修复版本时优先升级，"
+        "不建议豁免。"
+    )
+    result = run_structured_triage(_demo_vuln, _demo_compliance)
+    print(result.model_dump_json(indent=2))

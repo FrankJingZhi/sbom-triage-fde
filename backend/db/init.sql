@@ -50,3 +50,19 @@ CREATE TABLE IF NOT EXISTS sbom_vulns (
 -- 常用查询的 B-Tree 索引
 CREATE INDEX IF NOT EXISTS idx_sbom_vulns_cve_id ON sbom_vulns (cve_id);
 CREATE INDEX IF NOT EXISTS idx_sbom_vulns_scan_id ON sbom_vulns (scan_id);
+
+-- 离线包版本索引表：记录各生态注册表中真实存在的包版本，
+-- 供研判时校验 LLM 推荐升级版本是否真实存在（防幻觉版本号）
+CREATE TABLE IF NOT EXISTS pkg_registry_index (
+    id                 SERIAL PRIMARY KEY,
+    ecosystem          VARCHAR(32) NOT NULL,      -- 包生态（npm/pypi/maven 等）
+    pkg_name           VARCHAR(255) NOT NULL,     -- 包名
+    version            VARCHAR(64) NOT NULL,      -- 版本号
+    is_fixed_candidate BOOLEAN NOT NULL DEFAULT TRUE,  -- 是否可作为修复升级候选版本
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (ecosystem, pkg_name, version)
+);
+
+-- 按生态 + 包名查询全部已知版本的联合索引
+CREATE INDEX IF NOT EXISTS idx_pkg_registry_lookup
+    ON pkg_registry_index (ecosystem, pkg_name);
