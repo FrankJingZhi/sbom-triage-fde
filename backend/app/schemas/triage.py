@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 
 class TriageRequest(BaseModel):
@@ -57,7 +57,7 @@ class VulnTriageResult(BaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0, description="研判置信度 [0,1]")
     rationale: str = Field(..., description="研判依据，strip 后至少 10 个字符")
     source_parent_ids: list[int] = Field(
-        ..., min_length=1, description="合规溯源父块 ID 列表，非空且元素均为正整数"
+        ..., description="合规溯源父块 ID 列表，非空且元素均为正整数"
     )
 
     @field_validator("cve_id")
@@ -96,11 +96,40 @@ class VulnTriageResult(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _validate_cross_fields(self) -> "VulnTriageResult":
-        """跨字段一致性校验：动作与版本/依据必须匹配。"""
+    def _validate_cross_fields(self, info: ValidationInfo) -> "VulnTriageResult":
+        """跨字段一致性校验 + Day 7 离线版本存在性硬校验。
+
+        info.context 可选键：
+          - guardrail_fallback: True 时表示确定性护栏降级输出（仅 manual_review），
+            允许 source_parent_ids 为空（零召回场景）；LLM 输出绝不享受此例外。
+          - ecosystem / check_version_exists / get_valid_versions：
+            升级类动作的离线版本校验回调（查 pkg_registry_index）。
+        """
+        ctx = info.context or {}
+        guardrail_fallback = bool(ctx.get("guardrail_fallback"))
+
+        # 合规溯源红线：LLM 输出绝不允许空列表；仅护栏降级 manual_review 例外
+        if not self.source_parent_ids:
+            if not (guardrail_fallback and self.action == "manual_review"):
+                raise ValueError("source_parent_ids 不能为空（合规溯源红线）")
+
         if self.action == "upgrade":
             if not (self.recommended_version and self.recommended_version.strip()):
                 raise ValueError("action=upgrade 时 recommended_version 必须非空")
+            check = ctx.get("check_version_exists")
+            if callable(check):
+                ecosystem = ctx.get("ecosystem") or "npm"
+                version = self.recommended_version.strip()
+                if not check(ecosystem, self.pkg_name, version):
+                    get_valid = ctx.get("get_valid_versions")
+                    valid_versions = (
+                        get_valid(ecosystem, self.pkg_name) if callable(get_valid) else []
+                    )
+                    raise ValueError(
+                        f"推荐版本 {version} 不存在于离线制品库 pkg_registry_index，"
+                        f"请仅从以下真实可用版本中选择：{valid_versions}；"
+                        f"若无可用安全版本请降级为 manual_review"
+                    )
         if self.action == "exempt_vex":
             if not self.rationale.strip():
                 raise ValueError("action=exempt_vex 时 rationale 不能为空")

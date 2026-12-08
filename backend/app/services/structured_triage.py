@@ -57,17 +57,29 @@ def _build_client() -> instructor.Instructor:
 
 
 def run_structured_triage(
-    vuln_context: str, compliance_context: str, max_retries: int = 2
+    vuln_context: str,
+    compliance_context: str,
+    max_retries: int = 3,
+    validation_context: dict | None = None,
+    retry_hook=None,
 ) -> VulnTriageResult:
     """调用 LLM 网关做结构化研判，返回通过全部硬校验的 VulnTriageResult。
 
     校验失败（非法 CVE / 空溯源 / upgrade 缺版本等）时，Instructor 会把
     pydantic 错误回传给模型自动修正，最多重试 max_retries 次后抛出异常。
+
+    Day 7 扩展：
+      - validation_context：透传给 pydantic 的校验上下文（instructor 的
+        create 参数名为 context=，validation_context= 会被静默忽略，
+        这里显式映射，切勿改回）；供离线版本存在性硬校验回调使用。
+      - retry_hook：每次校验失败触发一次的无参回调（用于统计重试次数）。
     """
     model = os.getenv("LLM_MODEL", "")
     if not model:
         raise RuntimeError("缺少 LLM_MODEL 环境变量（请检查项目根目录 .env）")
     client = _build_client()
+    if retry_hook is not None:
+        client.hooks.on("parse:error", lambda *args, **kwargs: retry_hook())
     user_prompt = (
         f"【漏洞信息】\n{vuln_context}\n\n"
         f"【合规条款（含 parent_id）】\n{compliance_context}\n\n"
@@ -77,6 +89,7 @@ def run_structured_triage(
         model=model,
         response_model=VulnTriageResult,
         max_retries=max_retries,
+        context=validation_context,
         temperature=0.2,
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},

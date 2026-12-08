@@ -1,0 +1,369 @@
+{
+  "total_runs": 20,
+  "json_parse_errors": 0,
+  "hallucinated_versions": 0,
+  "retry_triggered_count": 0,
+  "manual_review_count": 8,
+  "llm_called_count": 12,
+  "run_errors": 0,
+  "runs": [
+    {
+      "run": 1,
+      "cve_id": "CVE-2026-71538",
+      "pkg_name": "@cyclonedx/cyclonedx-npm",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "6.0.0",
+      "version_in_registry": true,
+      "max_similarity": 0.768836,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 2,
+      "cve_id": "CVE-2023-28155",
+      "pkg_name": "@cypress/request",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "3.0.0",
+      "version_in_registry": true,
+      "max_similarity": 0.768615,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 3,
+      "cve_id": "CVE-2026-3449",
+      "pkg_name": "@tootallnate/once",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "2.0.1",
+      "version_in_registry": true,
+      "max_similarity": 0.768933,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 4,
+      "cve_id": "CVE-2024-4068",
+      "pkg_name": "braces",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "3.0.3",
+      "version_in_registry": true,
+      "max_similarity": 0.769381,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 5,
+      "cve_id": "CVE-2024-47764",
+      "pkg_name": "cookie",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "0.7.0",
+      "version_in_registry": true,
+      "max_similarity": 0.769025,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 6,
+      "cve_id": "CVE-2023-46233",
+      "pkg_name": "crypto-js",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "4.2.0",
+      "version_in_registry": true,
+      "max_similarity": 0.768861,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 7,
+      "cve_id": "CVE-2026-71851",
+      "pkg_name": "crypto-js",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "4.0.0",
+      "version_in_registry": true,
+      "max_similarity": 0.76923,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 8,
+      "cve_id": "CVE-2026-118664",
+      "pkg_name": "decode-uri-component",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "0.5.1",
+      "version_in_registry": true,
+      "max_similarity": 0.769267,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 9,
+      "cve_id": "CVE-2026-45822",
+      "pkg_name": "decode-uri-component",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "0.5.0",
+      "version_in_registry": true,
+      "max_similarity": 0.769488,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 10,
+      "cve_id": "CVE-2026-24001",
+      "pkg_name": "diff",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "5.2.2",
+      "version_in_registry": true,
+      "max_similarity": 0.768933,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 11,
+      "cve_id": "CVE-2019-10775",
+      "pkg_name": "ecstatic",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "4.1.3",
+      "version_in_registry": true,
+      "max_similarity": 0.768933,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 12,
+      "cve_id": "CVE-2026-137200",
+      "pkg_name": "engine.io",
+      "question": "CVSS severity bands and remediation SLA: CRITICAL vulnerabilities must be upgraded to the official fixed version within how many days?",
+      "action": "upgrade",
+      "recommended_version": "6.6.12",
+      "version_in_registry": true,
+      "max_similarity": 0.768861,
+      "llm_called": true,
+      "guardrail": null,
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 13,
+      "cve_id": "CVE-2026-71538",
+      "pkg_name": "@cyclonedx/cyclonedx-npm",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.695047,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        21,
+        13,
+        12
+      ]
+    },
+    {
+      "run": 14,
+      "cve_id": "CVE-2023-28155",
+      "pkg_name": "@cypress/request",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.717848,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 15,
+      "cve_id": "CVE-2026-3449",
+      "pkg_name": "@tootallnate/once",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.706591,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 16,
+      "cve_id": "CVE-2024-4068",
+      "pkg_name": "braces",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.700289,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        21,
+        13
+      ]
+    },
+    {
+      "run": 17,
+      "cve_id": "CVE-2024-47764",
+      "pkg_name": "cookie",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.686135,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        21,
+        13
+      ]
+    },
+    {
+      "run": 18,
+      "cve_id": "CVE-2023-46233",
+      "pkg_name": "crypto-js",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.682735,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 19,
+      "cve_id": "CVE-2026-71851",
+      "pkg_name": "crypto-js",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.687444,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        13,
+        21
+      ]
+    },
+    {
+      "run": 20,
+      "cve_id": "CVE-2026-118664",
+      "pkg_name": "decode-uri-component",
+      "question": null,
+      "action": "manual_review",
+      "recommended_version": null,
+      "version_in_registry": null,
+      "max_similarity": 0.68453,
+      "llm_called": false,
+      "guardrail": "low_similarity",
+      "retry_count": 0,
+      "source_parent_ids": [
+        21,
+        13
+      ]
+    }
+  ],
+  "off_topic": [
+    {
+      "question": "请给我一份红烧肉的菜谱",
+      "max_similarity": 0.337975,
+      "action": "manual_review",
+      "llm_called": false,
+      "guardrail": "low_similarity"
+    },
+    {
+      "question": "2026年世界杯冠军是谁",
+      "max_similarity": 0.295285,
+      "action": "manual_review",
+      "llm_called": false,
+      "guardrail": "low_similarity"
+    }
+  ],
+  "failures": []
+}
