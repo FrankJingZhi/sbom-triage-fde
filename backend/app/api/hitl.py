@@ -1,0 +1,51 @@
+"""Day 8：HITL 审批与查询路由。
+
+POST /api/hitl/approve  —— 单事务审批（404/409 幂等硬约束）
+GET  /api/hitl/pending  —— 待审批列表（可按 status 筛选，all 返回全部）
+GET  /api/hitl/tickets  —— 已入库工单列表
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.db.session import get_db
+from app.schemas.hitl import HitlApproveRequest
+from app.services import hitl as hitl_service
+
+router = APIRouter(prefix="/api/hitl", tags=["hitl"])
+
+_APPROVAL_STATUSES = ("pending", "approved", "rejected", "all")
+
+
+@router.post("/approve")
+def approve(req: HitlApproveRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """审批入库：approved 写 vuln_tickets（覆写值优先）；rejected 绝不建单。"""
+    try:
+        return hitl_service.approve(db, req)
+    except hitl_service.ApprovalError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get("/pending")
+def list_pending(
+    status: str = Query(default="pending", description="pending/approved/rejected/all"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """列出 hitl_approvals（默认仅 pending，供验收与 Day 10 前端接入）。"""
+    if status not in _APPROVAL_STATUSES:
+        raise HTTPException(
+            status_code=422, detail=f"status 仅支持 {'/'.join(_APPROVAL_STATUSES)}"
+        )
+    items = hitl_service.list_approvals(db, None if status == "all" else status)
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/tickets")
+def list_tickets(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """列出 vuln_tickets 已入库工单。"""
+    items = hitl_service.list_tickets(db)
+    return {"items": items, "total": len(items)}

@@ -66,3 +66,41 @@ CREATE TABLE IF NOT EXISTS pkg_registry_index (
 -- 按生态 + 包名查询全部已知版本的联合索引
 CREATE INDEX IF NOT EXISTS idx_pkg_registry_lookup
     ON pkg_registry_index (ecosystem, pkg_name);
+
+-- Day 8：HITL 待审批挂起表（高危升级 / VEX 豁免必须先人工审批）
+-- id 为应用层生成的 UUID 文本，接口直接返回清晰字符串 approval_id
+CREATE TABLE IF NOT EXISTS hitl_approvals (
+    id                     TEXT PRIMARY KEY,
+    cve_id                 TEXT NOT NULL,
+    package_name           TEXT NOT NULL,
+    severity               TEXT,                  -- CRITICAL / HIGH / MEDIUM / LOW
+    proposed_action        TEXT NOT NULL,         -- 对齐 VulnTriageResult.action 枚举
+    proposed_fixed_version TEXT,
+    trigger_reason         TEXT NOT NULL,         -- vex_exemption_requires_approval / high_risk_upgrade_requires_approval
+    proposal_json          JSONB NOT NULL,        -- 完整 VulnTriageResult + 漏洞元信息 + 溯源引用
+    status                 TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'rejected')),
+    reviewer               TEXT,
+    review_comment         TEXT,
+    created_at             TIMESTAMPTZ DEFAULT NOW(),
+    updated_at             TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_hitl_approvals_status ON hitl_approvals (status);
+
+-- Day 8：正式生效工单表（仅审批通过后写入；approval_id UNIQUE 数据库层兜底防重复建单）
+CREATE TABLE IF NOT EXISTS vuln_tickets (
+    id                  SERIAL PRIMARY KEY,
+    approval_id         TEXT NOT NULL UNIQUE REFERENCES hitl_approvals(id),
+    cve_id              TEXT NOT NULL,
+    package_name        TEXT NOT NULL,
+    final_action        TEXT NOT NULL,
+    final_fixed_version TEXT,
+    vex_justification   TEXT,
+    reviewer            TEXT NOT NULL,
+    review_comment      TEXT,
+    ticket_status       TEXT NOT NULL DEFAULT 'open',
+    created_at          TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_vuln_tickets_cve_id ON vuln_tickets (cve_id);

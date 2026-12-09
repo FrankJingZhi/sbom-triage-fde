@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 from app.api.documents import router as documents_router  # noqa: E402
+from app.api.hitl import router as hitl_router  # noqa: E402
 from app.api.triage import router as triage_router  # noqa: E402
 from app.api.vulns import router as vulns_router  # noqa: E402
 from app.db.session import engine  # noqa: E402
@@ -42,6 +43,8 @@ app.include_router(triage_router)
 # Day 5：只读 PDF 获取 + SBOM 漏洞列表
 app.include_router(documents_router)
 app.include_router(vulns_router)
+# Day 8：HITL 审批与查询
+app.include_router(hitl_router)
 
 
 @app.get("/health")
