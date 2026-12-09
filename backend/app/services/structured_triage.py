@@ -16,7 +16,10 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -29,6 +32,25 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.schemas.triage import VulnTriageResult  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+
+def _classify_failure_reason(error: Exception) -> str:
+    """把 pydantic/Instructor 校验错误归类为可读的失败原因标签。
+
+    - no_safe_version_in_registry：离线库中该包无任何可用候选版本
+      （典型 0-day：pkg_registry_index 无安全修复版本）；
+    - invalid_version：推荐版本不存在于 pkg_registry_index（模型虚构版本号）；
+    - schema_validation_failed：其余 Schema 硬校验失败（非法 CVE / 空溯源等）。
+    """
+    message = str(error)
+    if "不存在于离线制品库" in message or "pkg_registry_index" in message:
+        if "选择：[]" in message:
+            return "no_safe_version_in_registry"
+        return "invalid_version"
+    return "schema_validation_failed"
+
 
 _SYSTEM_PROMPT = (
     "你是企业开源合规与安全研判助手。只依据提供的漏洞信息与合规条款作答，"
@@ -78,8 +100,42 @@ def run_structured_triage(
     if not model:
         raise RuntimeError("缺少 LLM_MODEL 环境变量（请检查项目根目录 .env）")
     client = _build_client()
-    if retry_hook is not None:
-        client.hooks.on("parse:error", lambda *args, **kwargs: retry_hook())
+    # Day 9：每次校验失败都打结构化日志（cve_id / attempt n/max_retries / 原因）。
+    # cve_id 从漏洞上下文提取，不改调用签名（Day 7/8 的 runner 契约保持不变）。
+    cve_match = re.search(r"CVE-\d{4}-\d{4,}", vuln_context)
+    cve_id = cve_match.group(0) if cve_match else None
+    failure_counter = {"count": 0}
+
+    def _on_parse_error(error: Exception, **hook_kwargs) -> None:
+        failure_counter["count"] += 1
+        if retry_hook is not None:
+            retry_hook()
+        # tenacity attempt_number 从 1 起（初次=1，重试=2..max_retries+1），
+        # 日志口径封顶为 max_retries，清晰呈现 attempt 1/3、2/3、3/3。
+        attempt_number = int(
+            hook_kwargs.get("attempt_number") or failure_counter["count"]
+        )
+        is_last = bool(hook_kwargs.get("is_last_attempt"))
+        logger.warning(
+            json.dumps(
+                {
+                    "event": (
+                        "TRIAGE_VALIDATION_FAILED"
+                        if is_last
+                        else "TRIAGE_VALIDATION_RETRY"
+                    ),
+                    "cve_id": cve_id,
+                    "attempt": f"{min(attempt_number, max_retries)}/{max_retries}",
+                    "reason": _classify_failure_reason(error),
+                    "max_retries": max_retries,
+                    "is_last_attempt": is_last,
+                    "error": str(error)[:300],
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    client.hooks.on("parse:error", _on_parse_error)
     user_prompt = (
         f"【漏洞信息】\n{vuln_context}\n\n"
         f"【合规条款（含 parent_id）】\n{compliance_context}\n\n"

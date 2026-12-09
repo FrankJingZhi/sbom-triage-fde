@@ -87,3 +87,48 @@ export interface ActiveSource {
   bbox: BBox;
   nonce: number;
 }
+
+/** ===== Day 9：结构化流（/api/v1/triage/structured-stream）与故障降级类型 ===== */
+
+/** 结构化研判动作（对齐后端 VulnTriageResult.action 枚举） */
+export type TriageAction = 'upgrade' | 'exempt_vex' | 'manual_review';
+
+/** triage_result 帧中的 result 字段（对齐后端 VulnTriageResult） */
+export interface StructuredTriageResult {
+  cve_id: string;
+  pkg_name: string;
+  action: TriageAction;
+  recommended_version: string | null;
+  confidence: number;
+  rationale: string;
+  source_parent_ids: number[];
+}
+
+/** triage_result 帧（Day 9 新增 degraded 标识；guardrail 对齐后端护栏名） */
+export interface TriageResultFrame {
+  result: StructuredTriageResult;
+  guardrail: 'low_similarity' | 'retry_exhausted' | null;
+  llm_called: boolean;
+  max_similarity: number;
+  retry_count: number;
+  degraded?: boolean;
+}
+
+/** hitl_pending 帧（Day 8 结构化流：高危升级 / VEX 豁免挂起人工审批） */
+export interface HitlPendingFrame {
+  approval_id: string;
+  status: 'pending';
+  trigger_reason: string;
+  cve_id: string;
+  package_name: string;
+}
+
+/** 标准 error 帧（Day 9 兜底帧带 code / retryable；旧帧仅 message） */
+export interface SSEErrorFrame {
+  code?: string;
+  message?: string;
+  retryable?: boolean;
+}
+
+/** 前端研判错误分类：离线断网 / 服务端 HTTP 异常 / 流式传输中断 */
+export type TriageErrorKind = 'offline' | 'http' | 'stream';

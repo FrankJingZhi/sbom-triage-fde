@@ -1,4 +1,5 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import ErrorBoundary from './components/ErrorBoundary';
 import PdfPanel from './components/PdfPanel';
 import TriagePanel, { type TriageRequest } from './components/TriagePanel';
 import VulnPanel from './components/VulnPanel';
@@ -10,6 +11,21 @@ export default function App() {
   const [triageRequest, setTriageRequest] = useState<TriageRequest | null>(null);
   const [activeSource, setActiveSource] = useState<ActiveSource | null>(null);
   const nonceRef = useRef(0);
+
+  // Day 9：监听浏览器 online/offline，离线时顶部横幅提示（保留本地视图不清空）
+  const [online, setOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
+  useEffect(() => {
+    const goOnline = () => setOnline(true);
+    const goOffline = () => setOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
 
   // 角标/溯源标签点击：切换文档 + 跳页 + 高亮；同页重复点击靠 nonce 重放聚焦动效
   const handleCitationClick = useCallback((citation: Citation) => {
@@ -51,26 +67,41 @@ export default function App() {
         </span>
         <span className="ml-auto font-mono text-[10px] text-slate-300">{API_BASE_URL}</span>
       </header>
+      {!online && (
+        <div
+          className="flex shrink-0 items-center gap-2 border-b border-amber-300 bg-amber-100 px-4 py-1.5 text-[12px] font-semibold text-amber-900"
+          role="alert"
+        >
+          <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+          当前处于离线模式（Offline），已保留本地视图，恢复网络后可重试
+        </div>
+      )}
       <main className="flex min-h-0 flex-1">
         <section className="w-[38%] min-w-0 border-r border-slate-200">
-          <PdfPanel source={activeSource} />
+          <ErrorBoundary label="PDF 溯源面板">
+            <PdfPanel source={activeSource} />
+          </ErrorBoundary>
         </section>
         <section className="w-[30%] min-w-0 border-r border-slate-200">
-          <VulnPanel
-            selectedId={selectedVuln?.id ?? null}
-            onSelect={setSelectedVuln}
-            onTriage={handleTriage}
-          />
+          <ErrorBoundary label="漏洞列表面板">
+            <VulnPanel
+              selectedId={selectedVuln?.id ?? null}
+              onSelect={setSelectedVuln}
+              onTriage={handleTriage}
+            />
+          </ErrorBoundary>
         </section>
         <section className="min-w-0 flex-1">
-          <TriagePanel
-            request={triageRequest}
-            selectedVuln={selectedVuln}
-            activeIndex={activeSource?.index ?? null}
-            onCitationClick={handleCitationClick}
-            onManualSend={handleManualSend}
-            onRerun={handleRerun}
-          />
+          <ErrorBoundary label="AI 研判面板">
+            <TriagePanel
+              request={triageRequest}
+              selectedVuln={selectedVuln}
+              activeIndex={activeSource?.index ?? null}
+              onCitationClick={handleCitationClick}
+              onManualSend={handleManualSend}
+              onRerun={handleRerun}
+            />
+          </ErrorBoundary>
         </section>
       </main>
     </div>

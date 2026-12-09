@@ -1,26 +1,51 @@
-"""SSE 流式研判路由：POST /api/v1/triage/stream。"""
+"""SSE 流式研判路由：POST /api/v1/triage/stream 与 /structured-stream。
+
+Day 9：两个流式接口均支持可控故障注入（ENABLE_FAULT_INJECTION=true 时生效）：
+  - X-Chaos-Mode: http_500        -> 建流前直接返回干净 500 JSON；
+  - X-Chaos-Mode: mid_stream_error -> 流中途异常，由生成器兜底转 error 帧。
+开关关闭（默认）时请求头一律忽略，Day 1-8 主流程行为不变。
+"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.schemas.triage import TriageRequest
+from app.services.chaos import (
+    CHAOS_HTTP_500,
+    chaos_http_500_response,
+    resolve_chaos_mode,
+)
 from app.services.triage import fetch_vuln, stream_triage
 from app.services.triage_sse import stream_structured_triage
 
 router = APIRouter(prefix="/api/v1/triage", tags=["triage"])
 
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
 
 @router.post("/stream")
-def triage_stream(req: TriageRequest, db: Session = Depends(get_db)) -> StreamingResponse:
+def triage_stream(
+    req: TriageRequest,
+    db: Session = Depends(get_db),
+    x_chaos_mode: str | None = Header(default=None, alias="X-Chaos-Mode"),
+) -> StreamingResponse:
     """漏洞合规研判：先同步定位漏洞（查不到返回 404 JSON），再返回 SSE 流。
 
     同步路由由 FastAPI 放入线程池执行，数据库定位不会阻塞事件循环；
     SSE 生成器内部自行管理检索会话与异步 LLM 流。
     """
+    chaos_mode = resolve_chaos_mode(x_chaos_mode)
+    if chaos_mode == CHAOS_HTTP_500:
+        # 建流前直接返回干净 500 JSON（不含 traceback）
+        return chaos_http_500_response()
     vuln = fetch_vuln(db, req.scan_id, req.cve_id, req.vuln_id)
     if vuln is None:
         raise HTTPException(
@@ -31,26 +56,28 @@ def triage_stream(req: TriageRequest, db: Session = Depends(get_db)) -> Streamin
             ),
         )
     return StreamingResponse(
-        stream_triage(vuln, req.top_k, req.question),
+        stream_triage(vuln, req.top_k, req.question, chaos_mode=chaos_mode),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=_SSE_HEADERS,
     )
 
 
 @router.post("/structured-stream")
 def triage_structured_stream(
-    req: TriageRequest, db: Session = Depends(get_db)
+    req: TriageRequest,
+    db: Session = Depends(get_db),
+    x_chaos_mode: str | None = Header(default=None, alias="X-Chaos-Mode"),
 ) -> StreamingResponse:
     """Day 8：结构化护栏研判 SSE（Day 7 护栏 + 确定性 HITL 挂起）。
 
     帧顺序：meta -> citations -> triage_result -> (hitl_pending) -> done。
     命中高危升级 / VEX 豁免时仅写 hitl_approvals(pending)，done 帧带
     hitl_required=true 与 approval_id；既有 free-text /stream 不受影响。
+    Day 9：0-day 重试耗尽时 triage_result 帧带 degraded=true 的 manual_review。
     """
+    chaos_mode = resolve_chaos_mode(x_chaos_mode)
+    if chaos_mode == CHAOS_HTTP_500:
+        return chaos_http_500_response()
     vuln = fetch_vuln(db, req.scan_id, req.cve_id, req.vuln_id)
     if vuln is None:
         raise HTTPException(
@@ -61,11 +88,7 @@ def triage_structured_stream(
             ),
         )
     return StreamingResponse(
-        stream_structured_triage(vuln, req.top_k, req.question),
+        stream_structured_triage(vuln, req.top_k, req.question, chaos_mode=chaos_mode),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers=_SSE_HEADERS,
     )

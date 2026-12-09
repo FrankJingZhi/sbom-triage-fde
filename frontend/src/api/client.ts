@@ -1,5 +1,6 @@
 import type {
   DepScope,
+  TriageErrorKind,
   TriageStreamPayload,
   VulnListResponse,
 } from '../types/triage';
@@ -24,27 +25,82 @@ export async function fetchVulns(depScope?: DepScope): Promise<VulnListResponse>
   return (await res.json()) as VulnListResponse;
 }
 
-/** POST /api/v1/triage/stream：fetch + ReadableStream 消费 SSE（禁用 EventSource） */
+/** Day 9：研判请求错误（区分 离线断网 / 服务端 HTTP 异常 / 流式传输中断） */
+export class TriageStreamError extends Error {
+  readonly kind: TriageErrorKind;
+  readonly status?: number;
+
+  constructor(kind: TriageErrorKind, message: string, status?: number) {
+    super(message);
+    this.name = 'TriageStreamError';
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+/** Day 9：流式研判可选参数（endpoint 切换 + 仅 DEV 调试用的故障注入头） */
+export interface TriageStreamOptions {
+  /** 默认 free-text /stream；structured-stream 返回 triage_result 结构化帧 */
+  endpoint?: 'stream' | 'structured-stream';
+  /** 仅 DEV 调试下拉注入；后端还需 ENABLE_FAULT_INJECTION=true 才生效 */
+  chaosMode?: 'http_500' | 'mid_stream_error';
+}
+
+/** POST /api/v1/triage/{stream|structured-stream}：fetch + ReadableStream 消费 SSE。
+ *
+ * Day 9 错误契约（绝不白屏，全部转为 TriageStreamError 供 UI 渲染错误卡片）：
+ *  (a) fetch 网络异常（DevTools Offline / 断网）      -> kind='offline'
+ *  (b) 非 2xx HTTP 状态码（如模拟 500）              -> kind='http'（带 status）
+ *  (c) SSE 读流中途异常                               -> kind='stream'
+ * 流内 event: error 帧由调用方在 onFrame 中自行处理。
+ */
 export async function openTriageStream(
   payload: TriageStreamPayload,
   onFrame: (frame: SSEFrame) => void,
   signal?: AbortSignal,
+  options?: TriageStreamOptions,
 ): Promise<void> {
-  const res = await fetch(API_BASE_URL + '/api/v1/triage/stream', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify(payload),
-    signal,
-  });
+  const endpoint = options?.endpoint ?? 'stream';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (options?.chaosMode) headers['X-Chaos-Mode'] = options.chaosMode;
+
+  let res: Response;
+  try {
+    res = await fetch(API_BASE_URL + '/api/v1/triage/' + endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new TriageStreamError(
+      'offline',
+      '网络请求失败（可能处于离线状态）：' + detail,
+    );
+  }
+
   if (!res.ok) {
     let detail = 'HTTP ' + res.status;
     try {
-      const body = (await res.json()) as { detail?: string };
+      const body = (await res.json()) as { detail?: string; error_code?: string };
       if (body.detail) detail = body.detail;
+      if (body.error_code) detail += '（' + body.error_code + '）';
     } catch {
       // 非 JSON 错误体，保留状态码描述
     }
-    throw new Error('研判接口失败：' + detail);
+    throw new TriageStreamError('http', detail, res.status);
   }
-  await consumeSSEStream(res, onFrame);
+
+  try {
+    await consumeSSEStream(res, onFrame);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new TriageStreamError('stream', '流式传输中断：' + detail);
+  }
 }

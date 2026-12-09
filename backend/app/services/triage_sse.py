@@ -7,17 +7,28 @@
 
 HITL 红线：命中 should_require_hitl 时仅写 hitl_approvals(pending)，
 绝不写 vuln_tickets；推送 hitl_pending 后以 done(hitl_required=true) 优雅收尾。
+
+Day 9 扩展：
+  - 0-day 无安全版本：run_guarded_triage 重试耗尽后确定性降级 manual_review
+    （degraded=true / retry_count=3），triage_result 帧带 degraded 标识，
+    manual_review 不命中 HITL，绝不写 vuln_tickets，流以 done 平滑收尾；
+  - chaos_mode（仅 ENABLE_FAULT_INJECTION=true 时由路由解析传入）：
+    mid_stream_error 在 meta 帧后抛异常，由最外层兜底转标准 error 帧；
+  - 最外层 try/except：记录完整后端日志，推送 event: error
+    （code / message / retryable），绝不向前端泄露 traceback。
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from collections.abc import AsyncIterator
 from typing import Any
 
 from app.db.session import SessionLocal
+from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.hitl import create_pending_approval, should_require_hitl
 from app.services.triage import (
     _DEFAULT_DENOISE_HINT,
@@ -26,6 +37,8 @@ from app.services.triage import (
     _sse_frame,
 )
 from app.services.triage_guardrail import GuardedTriageOutcome, run_guarded_triage
+
+logger = logging.getLogger(__name__)
 
 # 进入 proposal_json / meta 的漏洞元信息字段（与 sbom_vulns 列对齐）
 _VULN_META_KEYS = (
@@ -69,10 +82,10 @@ def _strip_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-async def stream_structured_triage(
-    vuln: dict[str, Any], top_k: int, question: str | None = None
+async def _stream_structured_frames(
+    vuln: dict[str, Any], top_k: int, question: str | None, chaos_mode: str | None
 ) -> AsyncIterator[str]:
-    """结构化护栏 SSE 生成器：meta -> citations -> triage_result -> (hitl_pending) -> done。"""
+    """内部帧生成器：meta -> citations -> triage_result -> (hitl_pending) -> done。"""
     started = time.perf_counter()
     model = os.getenv("LLM_MODEL", "")
 
@@ -93,10 +106,14 @@ async def stream_structured_triage(
         },
     )
 
+    # Day 9：初始事件推完后的可控中途故障注入（开关关闭时 chaos_mode 恒为 None）
+    maybe_raise_mid_stream(chaos_mode)
+
     # 2. Day 7 护栏结构化研判（含低相似度短路 + 离线版本硬校验），放入线程池
     try:
         outcome = await asyncio.to_thread(_run_guarded_sync, vuln, question, top_k)
     except Exception as exc:
+        logger.exception("结构化研判执行失败 cve_id=%s", vuln.get("cve_id"))
         yield _sse_frame("error", {"message": f"结构化研判失败：{_safe_error_message(exc)}"})
         yield _sse_frame(
             "done",
@@ -117,10 +134,12 @@ async def stream_structured_triage(
             "llm_called": outcome.llm_called,
             "max_similarity": round(outcome.max_similarity, 6),
             "retry_count": outcome.retry_count,
+            "degraded": outcome.degraded,
         },
     )
 
     # 3. Day 8 确定性 HITL 触发判断（纯代码级，绝不依赖 LLM 自觉）
+    #    manual_review（含 0-day 安全降级）不命中任何触发条件，绝不建单/审批。
     trigger_reason = should_require_hitl(result, vuln)
     if trigger_reason is not None:
         proposal = {
@@ -131,12 +150,14 @@ async def stream_structured_triage(
             "max_similarity": round(outcome.max_similarity, 6),
             "llm_called": outcome.llm_called,
             "retry_count": outcome.retry_count,
+            "degraded": outcome.degraded,
         }
         try:
             approval_id = await asyncio.to_thread(
                 _insert_pending_sync, result, vuln, trigger_reason, proposal
             )
         except Exception as exc:
+            logger.exception("HITL 挂起入库失败 cve_id=%s", vuln.get("cve_id"))
             yield _sse_frame("error", {"message": f"HITL 挂起入库失败：{_safe_error_message(exc)}"})
             yield _sse_frame(
                 "done",
@@ -174,3 +195,48 @@ async def stream_structured_triage(
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
         },
     )
+
+
+async def stream_structured_triage(
+    vuln: dict[str, Any],
+    top_k: int,
+    question: str | None = None,
+    chaos_mode: str | None = None,
+) -> AsyncIterator[str]:
+    """Day 9：最外层统一兜底的结构化 SSE 生成器。
+
+    任何未捕获异常（含 mid_stream_error 故障注入）都会：
+      1. 记录完整后端异常日志（logger.exception，含堆栈，仅落服务端）；
+      2. 推送标准 error 帧（code / message / retryable=true，不含裸栈）；
+      3. 推送 done 帧后正常结束生成器，释放连接，绝不卡死。
+    """
+    started = time.perf_counter()
+    try:
+        async for frame in _stream_structured_frames(vuln, top_k, question, chaos_mode):
+            yield frame
+    except Exception:
+        logger.exception(
+            "结构化 SSE 流中途异常 cve_id=%s chaos_mode=%s",
+            vuln.get("cve_id"), chaos_mode,
+        )
+        yield _sse_frame(
+            "error",
+            {
+                "code": (
+                    CHAOS_MID_STREAM_CODE
+                    if chaos_mode == "mid_stream_error"
+                    else "STREAM_INTERNAL_ERROR"
+                ),
+                "message": "服务端流式处理异常，已安全中断，可重新发起研判",
+                "retryable": True,
+            },
+        )
+        yield _sse_frame(
+            "done",
+            {
+                "citation_count": 0,
+                "model": os.getenv("LLM_MODEL", ""),
+                "hitl_required": False,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            },
+        )

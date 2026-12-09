@@ -123,6 +123,8 @@ class GuardedTriageOutcome:
     max_similarity: float
     guardrail: str | None = None  # None | "low_similarity" | "retry_exhausted"
     retry_count: int = 0
+    # Day 9：确定性安全降级标识（low_similarity / retry_exhausted 均为 True）
+    degraded: bool = False
     citations: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
@@ -230,6 +232,7 @@ def run_guarded_triage(
             max_similarity=max_similarity,
             guardrail="low_similarity",
             citations=citations,
+            degraded=True,
         )
 
     # 3. 护栏二：离线版本硬校验上下文 + Instructor max_retries=3
@@ -275,6 +278,12 @@ def run_guarded_triage(
                     "pkg_name": vuln.get("pkg_name"),
                     "retry_count": retry_count,
                     "max_retries": 3,
+                    "degraded": True,
+                    "action": "manual_review",
+                    "message": (
+                        "离线版本库无可用安全修复版本，经 3 次校验重试"
+                        "（max_retries=3）后已安全降级为人工研判 manual_review"
+                    ),
                     "llm_called": True,
                     "error": error_message,
                 },
@@ -282,9 +291,10 @@ def run_guarded_triage(
             )
         )
         reason = (
-            "大模型连续多次输出的推荐版本均未通过离线制品库 pkg_registry_index "
-            "存在性硬校验（重试已耗尽），为避免虚构版本已安全降级，请人工从"
-            "真实可用版本中选择修复版本或另行处置。"
+            "离线版本库 pkg_registry_index 无通过校验的安全修复版本"
+            "（0-day 漏洞无可用安全版本或模型持续虚构版本号），"
+            "经 3 次校验重试（max_retries=3）后已安全降级为人工研判，"
+            "请人工从真实可用版本中选择修复版本或另行处置。"
         )
         return GuardedTriageOutcome(
             result=_manual_review_fallback(vuln, citations, reason),
@@ -294,5 +304,6 @@ def run_guarded_triage(
             retry_count=retry_count,
             citations=citations,
             error=error_message,
+            degraded=True,
         )
 

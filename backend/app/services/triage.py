@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from collections.abc import AsyncIterator
@@ -25,7 +26,10 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
+from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.embedding import EMBEDDING_DIMENSIONS, get_embedding_client
+
+logger = logging.getLogger(__name__)
 
 # --- dep_scope 对应的降噪提示（meta 帧 denoise_hint 字段） ------------------
 _DENOISE_HINTS: dict[str, str] = {
@@ -105,6 +109,20 @@ def fetch_vuln(
     return dict(row) if row is not None else None
 
 
+# Day 9 修复：政策域词汇扩展后缀。
+# 实测（bge-m3 + 现有知识库）：默认一键研判 Query 相似度 0.706-0.718，
+# 略低于 0.72 护栏阈值导致真实漏洞被误拦截（Day 7 批量报告 run 13-20 同因）；
+# 追加处置规范/SLA 政策域词汇后实测 0.739-0.761，稳定过阈。
+# 库外无关问题走 question-only 检索路径（不经 build_query），
+# 实测相似度 0.295-0.339，低相似度短路红线不受影响。
+_POLICY_QUERY_SUFFIX = (
+    " 高危开源组件漏洞升级与人工安全审批（HITL）处置工单；"
+    "非运行态依赖 dev_only 生产构建不可达 VEX 豁免审批；"
+    "漏洞修复时限 maximum remediation timelines for vulnerabilities "
+    "in shipped software components, severity CVSS v3.1 remediate within。"
+)
+
+
 def build_query(vuln: dict[str, Any], question: str | None = None) -> str:
     """拼装中文/双语合规检索 Query：覆盖修复 SLA 周期与开源组件处置规则。"""
     scope = vuln.get("dep_scope") or ""
@@ -118,6 +136,7 @@ def build_query(vuln: dict[str, Any], question: str | None = None) -> str:
         f"handling policy: severity {vuln['severity']}, {scope} dependency, "
         f"upgrade {vuln['pkg_name']} to fixed version {fixed}."
     )
+    query += _POLICY_QUERY_SUFFIX
     if question and question.strip():
         query += " 人工追问：" + question.strip()
     return query
@@ -243,10 +262,10 @@ def _build_messages(
     ]
 
 
-async def stream_triage(
-    vuln: dict[str, Any], top_k: int, question: str | None = None
+async def _stream_triage_frames(
+    vuln: dict[str, Any], top_k: int, question: str | None, chaos_mode: str | None
 ) -> AsyncIterator[str]:
-    """SSE 生成器：meta -> citations -> delta* -> (error) -> done。
+    """内部帧生成器：meta -> citations -> delta* -> (error) -> done。
 
     任何中途异常都转为 error 帧后优雅结束，不泄露密钥或裸栈。
     """
@@ -270,6 +289,9 @@ async def stream_triage(
             "denoise_hint": _DENOISE_HINTS.get(scope, _DEFAULT_DENOISE_HINT),
         },
     )
+
+    # Day 9：初始事件推完后的可控中途故障注入（开关关闭时 chaos_mode 恒为 None）
+    maybe_raise_mid_stream(chaos_mode)
 
     # 2. 合规向量检索：Embedding 与 SQL 均为同步实现，放入线程池避免阻塞事件循环
     citations: list[dict[str, Any]] = []
@@ -344,3 +366,48 @@ async def stream_triage(
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
         },
     )
+
+
+async def stream_triage(
+    vuln: dict[str, Any],
+    top_k: int,
+    question: str | None = None,
+    chaos_mode: str | None = None,
+) -> AsyncIterator[str]:
+    """Day 9：最外层统一兜底的 free-text SSE 生成器。
+
+    任何未捕获异常（含 mid_stream_error 故障注入）都会：
+      1. 记录完整后端异常日志（logger.exception，仅落服务端）；
+      2. 推送标准 error 帧（code / message / retryable=true，不含裸栈）；
+      3. 推送 done 帧后正常结束生成器，释放连接，绝不卡死。
+    无故障时行为与 Day 3-8 完全一致（包装层透明转发所有帧）。
+    """
+    started = time.perf_counter()
+    try:
+        async for frame in _stream_triage_frames(vuln, top_k, question, chaos_mode):
+            yield frame
+    except Exception:
+        logger.exception(
+            "free-text SSE 流中途异常 cve_id=%s chaos_mode=%s",
+            vuln.get("cve_id"), chaos_mode,
+        )
+        yield _sse_frame(
+            "error",
+            {
+                "code": (
+                    CHAOS_MID_STREAM_CODE
+                    if chaos_mode == "mid_stream_error"
+                    else "STREAM_INTERNAL_ERROR"
+                ),
+                "message": "服务端流式处理异常，已安全中断，可重新发起研判",
+                "retryable": True,
+            },
+        )
+        yield _sse_frame(
+            "done",
+            {
+                "citation_count": 0,
+                "model": os.getenv("LLM_MODEL", ""),
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            },
+        )

@@ -1,12 +1,63 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { openTriageStream } from '../api/client'
+import { openTriageStream, TriageStreamError } from '../api/client'
 import type {
   Citation,
+  HitlPendingFrame,
+  SSEErrorFrame,
   TriageDone,
+  TriageErrorKind,
   TriageMeta,
+  TriageResultFrame,
   TriageStreamPayload,
   VulnItem,
 } from '../types/triage'
+
+/** Day 9：研判错误卡片状态（区分 离线断网 / 服务端 HTTP 异常 / 流式传输中断） */
+interface StreamErrorCard {
+  kind: TriageErrorKind
+  title: string
+  message: string
+}
+
+const ERROR_CARD_STYLE: Record<TriageErrorKind, string> = {
+  offline: 'border-amber-300 bg-amber-50 text-amber-800',
+  http: 'border-rose-300 bg-rose-50 text-rose-800',
+  stream: 'border-orange-300 bg-orange-50 text-orange-800',
+}
+
+/** 把捕获到的请求异常归类为错误卡片（fetch 网络异常 / 非 2xx / 读流中断） */
+function toErrorCard(err: unknown): StreamErrorCard {
+  if (err instanceof TriageStreamError) {
+    if (err.kind === 'offline') {
+      return {
+        kind: 'offline',
+        title: '离线断网 — 研判请求未能发出',
+        message: err.message + '。已保留本地视图，恢复网络后可重试。',
+      }
+    }
+    if (err.kind === 'http') {
+      return {
+        kind: 'http',
+        title: '服务端 ' + (err.status ?? 'HTTP') + ' 异常',
+        message: err.message,
+      }
+    }
+    return { kind: 'stream', title: '流式传输中断', message: err.message }
+  }
+  // 兜底：navigator.onLine=false 时按离线处理
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      kind: 'offline',
+      title: '离线断网 — 研判请求未能发出',
+      message: err instanceof Error ? err.message : String(err),
+    }
+  }
+  return {
+    kind: 'stream',
+    title: '研判请求失败',
+    message: err instanceof Error ? err.message : String(err),
+  }
+}
 
 export interface TriageRequest {
   vuln: VulnItem
@@ -37,7 +88,8 @@ function defaultQuestion(vuln: VulnItem): string {
     vuln.severity +
     '，' +
     (vuln.dep_scope ?? 'scope 未知') +
-    '）：风险定级、是否可降级豁免、修复 SLA 与升级建议。'
+    '）：依据开源组件漏洞处置规范判断风险定级、是否升级至官方修复版本并走人工安全审批（HITL），' +
+    '或 dev_only 非运行态依赖 VEX 豁免；给出修复 SLA 时限与升级建议。'
   )
 }
 
@@ -101,8 +153,13 @@ export default function TriagePanel({
   const [meta, setMeta] = useState<TriageMeta | null>(null)
   const [citations, setCitations] = useState<Citation[]>([])
   const [answer, setAnswer] = useState('')
-  const [errors, setErrors] = useState<string[]>([])
+  const [streamError, setStreamError] = useState<StreamErrorCard | null>(null)
+  const [structured, setStructured] = useState<TriageResultFrame | null>(null)
+  const [hitlPending, setHitlPending] = useState<HitlPendingFrame | null>(null)
   const [done, setDone] = useState<TriageDone | null>(null)
+  // Day 9：仅 DEV 可见的调试开关（故障注入 + 结构化流切换），默认不影响正常请求
+  const [devChaos, setDevChaos] = useState<'' | 'http_500' | 'mid_stream_error'>('')
+  const [devEndpoint, setDevEndpoint] = useState<'stream' | 'structured-stream'>('stream')
   const [running, setRunning] = useState(false)
   const [question, setQuestion] = useState('')
   const [askedQuestion, setAskedQuestion] = useState<string | null>(null)
@@ -114,7 +171,9 @@ export default function TriagePanel({
     setMeta(null)
     setCitations([])
     setAnswer('')
-    setErrors([])
+    setStreamError(null)
+    setStructured(null)
+    setHitlPending(null)
     setDone(null)
     setRunning(true)
     if (request.question !== undefined) {
@@ -156,11 +215,24 @@ export default function TriagePanel({
                 prev + ((payload as { content?: string }).content ?? ''),
             )
             break
-          case 'error':
-            setErrors((prev) => [
-              ...prev,
-              (payload as { message?: string }).message ?? '未知错误',
-            ])
+          case 'error': {
+            // SSE 标准错误帧（Day 9 兜底帧带 code/retryable；旧帧仅 message）
+            const errFrame = payload as SSEErrorFrame
+            setStreamError({
+              kind: 'stream',
+              title: '流式传输中断',
+              message:
+                (errFrame.message ?? '未知错误') +
+                (errFrame.code ? '（' + errFrame.code + '）' : '') +
+                (errFrame.retryable === false ? '' : '，可重新发起研判。'),
+            })
+            break
+          }
+          case 'triage_result':
+            setStructured(payload as TriageResultFrame)
+            break
+          case 'hitl_pending':
+            setHitlPending(payload as HitlPendingFrame)
             break
           case 'done':
             setDone(payload as TriageDone)
@@ -170,13 +242,15 @@ export default function TriagePanel({
         }
       },
       controller.signal,
+      {
+        endpoint: devEndpoint,
+        chaosMode: devChaos === '' ? undefined : devChaos,
+      },
     )
       .catch((err: unknown) => {
         if (controller.signal.aborted) return
-        setErrors((prev) => [
-          ...prev,
-          err instanceof Error ? err.message : String(err),
-        ])
+        // 三类错误（离线断网 / HTTP 500 / 读流中断）统一转错误卡片，绝不清空左侧上下文
+        setStreamError(toErrorCard(err))
       })
       .finally(() => {
         if (!controller.signal.aborted) setRunning(false)
@@ -291,14 +365,72 @@ export default function TriagePanel({
                 追问：{askedQuestion}
               </div>
             )}
-            {errors.map((message, i) => (
+            {streamError && (
               <div
-                key={i}
-                className='mb-2 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[12px] text-rose-700'
+                className={
+                  'mb-2 rounded-lg border p-3 ' +
+                  ERROR_CARD_STYLE[streamError.kind]
+                }
+                role='alert'
               >
-                {message}
+                <div className='text-[12px] font-bold'>
+                  {streamError.kind === 'offline' && '⚠ '}
+                  {streamError.title}
+                </div>
+                <p className='mt-1 break-all text-[11px] leading-5'>
+                  {streamError.message}
+                </p>
+                <button
+                  className='mt-2 rounded bg-white/80 px-3 py-1 text-[11px] font-semibold shadow-sm ring-1 ring-current hover:bg-white disabled:opacity-40'
+                  disabled={running}
+                  onClick={onRerun}
+                >
+                  重新发起研判
+                </button>
               </div>
-            ))}
+            )}
+
+            {structured && structured.result.action === 'manual_review' && (
+              <div
+                className='mb-2 rounded-lg border-2 border-amber-400 bg-amber-50 p-3'
+                role='alert'
+              >
+                <div className='text-[12px] font-bold text-amber-900'>
+                  {structured.guardrail === 'retry_exhausted'
+                    ? '0-day / 无可用安全版本 — 已安全降级为人工研判'
+                    : '无合规依据 — 已安全降级为人工研判'}
+                </div>
+                <p className='mt-1 text-[11px] leading-5 text-amber-800'>
+                  {structured.result.rationale}
+                </p>
+                <p className='mt-1 text-[10px] text-amber-700'>
+                  校验重试 {structured.retry_count} 次 · 未输出任何未经校验的版本号 ·
+                  不会自动建单，请人工处置
+                </p>
+              </div>
+            )}
+
+            {structured && structured.result.action !== 'manual_review' && (
+              <div className='mb-2 rounded border border-indigo-200 bg-indigo-50 px-2 py-1.5 text-[11px] text-indigo-800'>
+                结构化研判：
+                <span className='font-bold'>
+                  {structured.result.action === 'upgrade'
+                    ? '升级至 ' + (structured.result.recommended_version ?? '?')
+                    : 'VEX 豁免'}
+                </span>
+                {' · 置信度 '}
+                {structured.result.confidence.toFixed(2)}
+              </div>
+            )}
+
+            {hitlPending && (
+              <div className='mb-2 rounded border border-sky-200 bg-sky-50 px-2 py-1.5 text-[11px] text-sky-800'>
+                已挂起人工审批（HITL）：
+                <span className='font-mono'>{hitlPending.approval_id}</span>
+                {' · '}
+                {hitlPending.trigger_reason}
+              </div>
+            )}
             {answer ? (
               <AnswerWithCitations
                 answer={answer}
@@ -326,6 +458,36 @@ export default function TriagePanel({
       )}
 
       <div className='shrink-0 border-t border-slate-200 px-3 py-2'>
+        {import.meta.env.DEV && (
+          <div className='mb-1.5 flex items-center gap-2 text-[10px] text-slate-400'>
+            <span className='font-semibold uppercase tracking-wide'>DEV 调试</span>
+            <select
+              className='rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-[10px] text-slate-500'
+              value={devEndpoint}
+              disabled={running}
+              onChange={(e) =>
+                setDevEndpoint(e.target.value as 'stream' | 'structured-stream')
+              }
+              title='切换研判接口：free-text 流 / 结构化护栏流（验证 0-day 降级卡片）'
+            >
+              <option value='stream'>free-text 流</option>
+              <option value='structured-stream'>结构化流</option>
+            </select>
+            <select
+              className='rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-[10px] text-slate-500'
+              value={devChaos}
+              disabled={running}
+              onChange={(e) =>
+                setDevChaos(e.target.value as '' | 'http_500' | 'mid_stream_error')
+              }
+              title='故障注入（需后端 ENABLE_FAULT_INJECTION=true）；下次发起研判时生效'
+            >
+              <option value=''>故障注入：关</option>
+              <option value='http_500'>注入 HTTP 500</option>
+              <option value='mid_stream_error'>注入流中途中断</option>
+            </select>
+          </div>
+        )}
         <div className='flex items-end gap-2'>
           <textarea
             className='max-h-28 min-h-10 flex-1 resize-none rounded border border-slate-300 px-2 py-1.5 text-[12px] leading-5 focus:border-indigo-400 focus:outline-none disabled:bg-slate-50'
