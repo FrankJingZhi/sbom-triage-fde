@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
+from app.auth import CurrentUser, get_current_user, log_auth_context
 from app.db.session import get_db
 from app.schemas.hitl import HitlApproveRequest
 from app.services import hitl as hitl_service
@@ -22,8 +23,14 @@ _APPROVAL_STATUSES = ("pending", "approved", "rejected", "all")
 
 
 @router.post("/approve")
-def approve(req: HitlApproveRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def approve(
+    req: HitlApproveRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
     """审批入库：approved 写 vuln_tickets（覆写值优先）；rejected 绝不建单。"""
+    log_auth_context(current_user, path=request.url.path)
     try:
         return hitl_service.approve(db, req)
     except hitl_service.ApprovalError as exc:
@@ -32,10 +39,13 @@ def approve(req: HitlApproveRequest, db: Session = Depends(get_db)) -> dict[str,
 
 @router.get("/pending")
 def list_pending(
+    request: Request,
     status: str = Query(default="pending", description="pending/approved/rejected/all"),
     db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     """列出 hitl_approvals（默认仅 pending，供验收与 Day 10 前端接入）。"""
+    log_auth_context(current_user, path=request.url.path)
     if status not in _APPROVAL_STATUSES:
         raise HTTPException(
             status_code=422, detail=f"status 仅支持 {'/'.join(_APPROVAL_STATUSES)}"
@@ -45,7 +55,12 @@ def list_pending(
 
 
 @router.get("/tickets")
-def list_tickets(db: Session = Depends(get_db)) -> dict[str, Any]:
+def list_tickets(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
     """列出 vuln_tickets 已入库工单。"""
+    log_auth_context(current_user, path=request.url.path)
     items = hitl_service.list_tickets(db)
     return {"items": items, "total": len(items)}

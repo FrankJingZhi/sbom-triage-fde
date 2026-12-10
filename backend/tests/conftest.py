@@ -6,3 +6,51 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+
+# --- Day 11：JWT 鉴权测试夹具 ------------------------------------------------
+# 核心业务接口已统一接入 Depends(get_current_user)，旧测试须携带合法 Token。
+import os  # noqa: E402
+
+import pytest  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
+
+_REPO_ROOT = BACKEND_DIR.parent
+load_dotenv(_REPO_ROOT / ".env", encoding="utf-8", override=False)
+# .env 未配置密钥时（如 CI 裸环境）注入测试专用密钥，保证夹具可签发
+os.environ.setdefault("JWT_SECRET_KEY", "pytest-only-day11-test-secret")
+
+from app.auth import CurrentUser, create_access_token  # noqa: E402
+
+_TEST_USERS = {
+    "dev_team_a": CurrentUser(
+        username="dev_team_a",
+        tenant_id="tenant_a",
+        role="dev_team_a",
+        allowed_classifications=["public", "internal"],
+    ),
+    "sec_auditor": CurrentUser(
+        username="sec_auditor",
+        tenant_id="tenant_sec",
+        role="sec_auditor",
+        allowed_classifications=["public", "internal", "internal_0day"],
+    ),
+}
+
+
+@pytest.fixture()
+def dev_token() -> str:
+    """dev_team_a 合法 JWT（走真实签发链路）。"""
+    return create_access_token(_TEST_USERS["dev_team_a"])
+
+
+@pytest.fixture()
+def sec_token() -> str:
+    """sec_auditor 合法 JWT（走真实签发链路）。"""
+    return create_access_token(_TEST_USERS["sec_auditor"])
+
+
+@pytest.fixture()
+def auth_headers(sec_token) -> dict[str, str]:
+    """默认以 sec_auditor（最高密级演示角色）访问业务接口的 Header。"""
+    return {"Authorization": f"Bearer {sec_token}"}

@@ -97,9 +97,9 @@ def pending_vex(db_conn):
     db_conn.execute("DELETE FROM hitl_approvals WHERE package_name = %s", (seeded.pkg,))
 
 
-def test_approve_persists_all_edited_fields(db_conn, pending_upgrade):
+def test_approve_persists_all_edited_fields(db_conn, pending_upgrade, auth_headers):
     """人工覆写 版本 + 动作 + 备注 全部真实落库，而非沿用 AI 原始建议。"""
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     resp = client.post("/api/hitl/approve", json={
         "approval_id": pending_upgrade.approval_id,
         "decision": "approved",
@@ -120,9 +120,9 @@ def test_approve_persists_all_edited_fields(db_conn, pending_upgrade):
     assert row == ("upgrade", "3.1.4", "已人工覆写目标版本，按变更窗口执行", "sec_auditor")
 
 
-def test_approve_override_action_to_vex_uses_human_reason(db_conn, pending_upgrade):
+def test_approve_override_action_to_vex_uses_human_reason(db_conn, pending_upgrade, auth_headers):
     """覆写动作为 exempt_vex 时，vex_justification 优先取人工审批备注。"""
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     resp = client.post("/api/hitl/approve", json={
         "approval_id": pending_upgrade.approval_id,
         "decision": "approved",
@@ -137,9 +137,9 @@ def test_approve_override_action_to_vex_uses_human_reason(db_conn, pending_upgra
     assert row == ("exempt_vex", "dev_only 生产构建不可达，同意豁免")
 
 
-def test_vex_justification_falls_back_to_ai_rationale(db_conn, pending_vex):
+def test_vex_justification_falls_back_to_ai_rationale(db_conn, pending_vex, auth_headers):
     """未填写人工备注时回退 AI rationale（兼容既有行为）。"""
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     resp = client.post("/api/hitl/approve", json={
         "approval_id": pending_vex.approval_id, "decision": "approved",
     })
@@ -151,9 +151,9 @@ def test_vex_justification_falls_back_to_ai_rationale(db_conn, pending_vex):
     assert row[0] == "AI 原始研判理由（不应覆盖人工备注）。"
 
 
-def test_repeat_approve_after_override_still_409(db_conn, pending_upgrade):
+def test_repeat_approve_after_override_still_409(db_conn, pending_upgrade, auth_headers):
     """Day 8 幂等红线不回退：覆写审批后重复提交 409，工单仍 1 条。"""
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     first = client.post("/api/hitl/approve", json={
         "approval_id": pending_upgrade.approval_id,
         "decision": "approved", "override_fixed_version": "2.0.1",

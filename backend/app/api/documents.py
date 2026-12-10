@@ -12,8 +12,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
+
+from app.auth import CurrentUser, get_current_user, log_auth_context
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
@@ -46,8 +48,14 @@ def _resolve_document(doc_name: str) -> Path:
     raise HTTPException(status_code=404, detail=f"文档不存在：{doc_name}")
 
 
-@router.api_route("/{doc_name}", methods=["GET", "HEAD"])
-def get_document(doc_name: str) -> FileResponse:
+@router.get("/{doc_name}")
+@router.head("/{doc_name}")
+def get_document(
+    doc_name: str,
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> FileResponse:
     """按文件名返回合规 PDF（只读）。"""
+    log_auth_context(current_user, path=request.url.path)
     path = _resolve_document(doc_name)
     return FileResponse(path, media_type="application/pdf", filename=path.name)

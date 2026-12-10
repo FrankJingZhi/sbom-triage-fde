@@ -107,7 +107,7 @@ class _FakeAsyncOpenAI:
 
 
 def test_live_client_disconnect_stops_generation_and_logs(
-    db_conn, seeded_vuln, monkeypatch, caplog
+    db_conn, seeded_vuln, monkeypatch, caplog, auth_headers
 ):
     state = {"produced": 0, "closed": False}
     _FakeAsyncOpenAI.state = state
@@ -138,6 +138,7 @@ def test_live_client_disconnect_stops_generation_and_logs(
             f"POST /api/v1/triage/stream HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{port}\r\n"
             "Content-Type: application/json\r\n"
+            f"Authorization: {auth_headers['Authorization']}\r\n"
             "Accept: text/event-stream\r\n"
             f"Content-Length: {len(body)}\r\n"
             "Connection: close\r\n\r\n"

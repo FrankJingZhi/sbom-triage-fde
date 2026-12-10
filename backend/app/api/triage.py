@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.auth import CurrentUser, get_current_user, log_auth_context
 from app.db.session import get_db
 from app.schemas.triage import TriageRequest
 from app.services.chaos import (
@@ -36,6 +37,7 @@ def triage_stream(
     req: TriageRequest,
     request: Request,
     db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
     x_chaos_mode: str | None = Header(default=None, alias="X-Chaos-Mode"),
 ) -> StreamingResponse:
     """漏洞合规研判：先同步定位漏洞（查不到返回 404 JSON），再返回 SSE 流。
@@ -43,6 +45,7 @@ def triage_stream(
     同步路由由 FastAPI 放入线程池执行，数据库定位不会阻塞事件循环；
     SSE 生成器内部自行管理检索会话与异步 LLM 流。
     """
+    log_auth_context(current_user, path=request.url.path)
     chaos_mode = resolve_chaos_mode(x_chaos_mode)
     if chaos_mode == CHAOS_HTTP_500:
         # 建流前直接返回干净 500 JSON（不含 traceback）
@@ -68,6 +71,7 @@ def triage_structured_stream(
     req: TriageRequest,
     request: Request,
     db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
     x_chaos_mode: str | None = Header(default=None, alias="X-Chaos-Mode"),
 ) -> StreamingResponse:
     """Day 8：结构化护栏研判 SSE（Day 7 护栏 + 确定性 HITL 挂起）。
@@ -77,6 +81,7 @@ def triage_structured_stream(
     hitl_required=true 与 approval_id；既有 free-text /stream 不受影响。
     Day 9：0-day 重试耗尽时 triage_result 帧带 degraded=true 的 manual_review。
     """
+    log_auth_context(current_user, path=request.url.path)
     chaos_mode = resolve_chaos_mode(x_chaos_mode)
     if chaos_mode == CHAOS_HTTP_500:
         return chaos_http_500_response()

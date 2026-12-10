@@ -148,8 +148,8 @@ def _parse_sse(body):
     return events
 
 
-def _run_stream(seeded):
-    client = TestClient(app)
+def _run_stream(seeded, auth_headers):
+    client = TestClient(app, headers=auth_headers)
     with client.stream(
         "POST", "/api/v1/triage/structured-stream",
         json={"scan_id": seeded.scan_id, "cve_id": seeded.cve},
@@ -169,9 +169,9 @@ def _counts(db_conn, pkg):
     return approvals, tickets
 
 # 测试sse事件挂起和状态持久化
-def test_exempt_vex_pending(db_conn, seeded, mocked_llm):
+def test_exempt_vex_pending(db_conn, seeded, mocked_llm, auth_headers):
     mocked_llm.payload = _vex_payload(seeded)
-    events = _run_stream(seeded)
+    events = _run_stream(seeded, auth_headers)
     names = [e for e, _ in events]
     assert "hitl_pending" in names
     assert names.index("citations") < names.index("hitl_pending")
@@ -188,10 +188,10 @@ def test_exempt_vex_pending(db_conn, seeded, mocked_llm):
 
 
 @pytest.mark.parametrize("severity", ["CRITICAL", "HIGH"])
-def test_high_risk_upgrade_pending(db_conn, seeded, mocked_llm, severity):
+def test_high_risk_upgrade_pending(db_conn, seeded, mocked_llm, severity, auth_headers):
     db_conn.execute("UPDATE sbom_vulns SET severity = %s WHERE id = %s", (severity, seeded.vuln_id))
     mocked_llm.payload = _upgrade_payload(seeded)
-    events = _run_stream(seeded)
+    events = _run_stream(seeded, auth_headers)
     by_name = dict(events)
     assert "hitl_pending" in by_name
     hp = by_name["hitl_pending"]
@@ -202,10 +202,10 @@ def test_high_risk_upgrade_pending(db_conn, seeded, mocked_llm, severity):
     assert approvals == 1 and tickets == 0
 
 
-def test_approve_with_override(db_conn, seeded, mocked_llm):
+def test_approve_with_override(db_conn, seeded, mocked_llm, auth_headers):
     mocked_llm.payload = _upgrade_payload(seeded)
-    approval_id = dict(_run_stream(seeded))["hitl_pending"]["approval_id"]
-    client = TestClient(app)
+    approval_id = dict(_run_stream(seeded, auth_headers))["hitl_pending"]["approval_id"]
+    client = TestClient(app, headers=auth_headers)
     pending = client.get("/api/hitl/pending").json()
     assert any(it["id"] == approval_id for it in pending["items"])
     resp = client.post("/api/hitl/approve", json={
@@ -226,10 +226,10 @@ def test_approve_with_override(db_conn, seeded, mocked_llm):
     assert any(it["approval_id"] == approval_id for it in client.get("/api/hitl/tickets").json()["items"])
 
 
-def test_repeat_approve_409_and_reject_no_ticket(db_conn, seeded, mocked_llm):
+def test_repeat_approve_409_and_reject_no_ticket(db_conn, seeded, mocked_llm, auth_headers):
     mocked_llm.payload = _upgrade_payload(seeded)
-    approval_id = dict(_run_stream(seeded))["hitl_pending"]["approval_id"]
-    client = TestClient(app)
+    approval_id = dict(_run_stream(seeded, auth_headers))["hitl_pending"]["approval_id"]
+    client = TestClient(app, headers=auth_headers)
     first = client.post("/api/hitl/approve", json={"approval_id": approval_id, "decision": "approved"})
     assert first.status_code == 200
     repeat = client.post("/api/hitl/approve", json={"approval_id": approval_id, "decision": "approved"})
@@ -237,7 +237,7 @@ def test_repeat_approve_409_and_reject_no_ticket(db_conn, seeded, mocked_llm):
     _, tickets = _counts(db_conn, seeded.pkg)
     assert tickets == 1
     mocked_llm.payload = _vex_payload(seeded)
-    approval_id2 = dict(_run_stream(seeded))["hitl_pending"]["approval_id"]
+    approval_id2 = dict(_run_stream(seeded, auth_headers))["hitl_pending"]["approval_id"]
     rejected = client.post("/api/hitl/approve", json={
         "approval_id": approval_id2, "decision": "rejected", "review_comment": "豁免依据不足",
     })

@@ -211,9 +211,9 @@ def test_zero_day_max_retries_degrades_to_manual_review(monkeypatch, caplog):
 # 场景 2：ENABLE_FAULT_INJECTION=true + http_500 -> 干净 500 JSON
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("path", _STREAM_PATHS)
-def test_chaos_http_500_returns_clean_json(monkeypatch, path):
+def test_chaos_http_500_returns_clean_json(monkeypatch, path, auth_headers):
     monkeypatch.setenv("ENABLE_FAULT_INJECTION", "true")
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     resp = client.post(
         path,
         json={"scan_id": "scan-day9-chaos", "cve_id": ZERO_DAY_CVE},
@@ -231,11 +231,11 @@ def test_chaos_http_500_returns_clean_json(monkeypatch, path):
 # 场景 3：mid_stream_error -> 初始事件后标准 error 帧，流平滑结束不挂死
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("path", _STREAM_PATHS)
-def test_chaos_mid_stream_error_emits_sse_error_event(monkeypatch, path):
+def test_chaos_mid_stream_error_emits_sse_error_event(monkeypatch, path, auth_headers):
     monkeypatch.setenv("ENABLE_FAULT_INJECTION", "true")
     # 定位漏洞走 mock：中途注入发生在 meta 之后、检索/LLM 之前，无需 DB/额度
     monkeypatch.setattr("app.api.triage.fetch_vuln", lambda *a, **k: _zero_day_vuln())
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     with client.stream(
         "POST",
         path,
@@ -265,11 +265,11 @@ def test_chaos_mid_stream_error_emits_sse_error_event(monkeypatch, path):
 # 场景 4：开关默认关闭 -> 携带 X-Chaos-Mode 也不注入，主流程不受影响
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("path", _STREAM_PATHS)
-def test_chaos_disabled_by_default(monkeypatch, path):
+def test_chaos_disabled_by_default(monkeypatch, path, auth_headers):
     monkeypatch.delenv("ENABLE_FAULT_INJECTION", raising=False)
     # 漏洞定位返回 None -> 正常主流程应返回 404 JSON（而非被注入的 500）
     monkeypatch.setattr("app.api.triage.fetch_vuln", lambda *a, **k: None)
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     resp = client.post(
         path,
         json={"scan_id": "scan-day9-chaos", "cve_id": ZERO_DAY_CVE},
@@ -335,7 +335,7 @@ def zero_day_seeded(db_conn):
 
 
 def test_zero_day_structured_stream_writes_no_tickets(
-    db_conn, zero_day_seeded, monkeypatch, caplog
+    db_conn, zero_day_seeded, monkeypatch, caplog, auth_headers
 ):
     seeded = zero_day_seeded
     versions = [f"9.9.{i}" for i in range(4)]
@@ -358,7 +358,7 @@ def test_zero_day_structured_stream_writes_no_tickets(
         lambda vec, k: [_citation(seeded.parent_id)],
     )
 
-    client = TestClient(app)
+    client = TestClient(app, headers=auth_headers)
     with caplog.at_level(logging.WARNING):
         with client.stream(
             "POST", "/api/v1/triage/structured-stream",

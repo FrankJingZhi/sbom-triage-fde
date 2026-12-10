@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.auth import CurrentUser, get_current_user, log_auth_context
 from app.db.session import get_db
 
 router = APIRouter(prefix="/api/vulns", tags=["vulns"])
@@ -87,10 +88,13 @@ def build_dependency_chain(
 
 @router.get("")
 def list_vulns(
+    request: Request,
     dep_scope: str | None = Query(default=None, description="依赖范围过滤"),
     db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     """漏洞列表 + 全量 dep_scope 去噪统计（统计不受过滤影响，供前端 Tab 展示）。"""
+    log_auth_context(current_user, path=request.url.path)
     if dep_scope is not None and dep_scope not in _DEP_SCOPES:
         raise HTTPException(
             status_code=422,

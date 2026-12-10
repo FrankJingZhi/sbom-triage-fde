@@ -31,6 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 from app.api.documents import router as documents_router  # noqa: E402
+from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
 from app.api.triage import router as triage_router  # noqa: E402
 from app.api.vulns import router as vulns_router  # noqa: E402
@@ -50,6 +51,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Day 11：JWT 双角色登录 / 当前用户（login 免鉴权，me 依赖 get_current_user）
+app.include_router(auth_router)
 # Day 3：SSE 流式研判接口
 app.include_router(triage_router)
 # Day 5：只读 PDF 获取 + SBOM 漏洞列表
