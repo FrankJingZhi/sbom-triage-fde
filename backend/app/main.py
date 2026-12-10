@@ -4,6 +4,7 @@
     uvicorn app.main:app --reload
 """
 
+import logging
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -13,6 +14,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 for _env_path in (_REPO_ROOT / ".env", _REPO_ROOT / "backend" / ".env"):
     if _env_path.is_file():
         load_dotenv(_env_path, encoding="utf-8", override=False)
+
+# --- Day 10：应用日志引导 ---------------------------------------------------
+# uvicorn 启动时只配置 uvicorn.* 自身的 logger，root 无 handler 且默认 WARNING，
+# 导致 app.* 的 INFO 日志（如 SSE 优雅断流 "SSE client disconnected"）被静默丢弃。
+# 这里显式给 root 挂 handler（WARNING 起步，避免 httpx/openai 等三方库刷屏），
+# 并将 app 包 logger 提升到 INFO，保证断流/审批等关键事件可见。
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(levelname)s:     %(name)s - %(message)s",
+)
+logging.getLogger("app").setLevel(logging.INFO)
 
 from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402

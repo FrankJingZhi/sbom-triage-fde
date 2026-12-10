@@ -27,12 +27,15 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from fastapi import Request
+
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.hitl import create_pending_approval, should_require_hitl
 from app.services.triage import (
     _DEFAULT_DENOISE_HINT,
     _DENOISE_HINTS,
+    _client_disconnected,
     _safe_error_message,
     _sse_frame,
 )
@@ -83,7 +86,11 @@ def _strip_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 async def _stream_structured_frames(
-    vuln: dict[str, Any], top_k: int, question: str | None, chaos_mode: str | None
+    vuln: dict[str, Any],
+    top_k: int,
+    question: str | None,
+    chaos_mode: str | None,
+    request: Request | None = None,
 ) -> AsyncIterator[str]:
     """内部帧生成器：meta -> citations -> triage_result -> (hitl_pending) -> done。"""
     started = time.perf_counter()
@@ -109,6 +116,11 @@ async def _stream_structured_frames(
     # Day 9：初始事件推完后的可控中途故障注入（开关关闭时 chaos_mode 恒为 None）
     maybe_raise_mid_stream(chaos_mode)
 
+    # Day 10：客户端已断开（前端停止生成）-> 优雅断流，不再执行结构化研判
+    if await _client_disconnected(request):
+        logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
+        return
+
     # 2. Day 7 护栏结构化研判（含低相似度短路 + 离线版本硬校验），放入线程池
     try:
         outcome = await asyncio.to_thread(_run_guarded_sync, vuln, question, top_k)
@@ -120,6 +132,11 @@ async def _stream_structured_frames(
             {"citation_count": 0, "model": model, "hitl_required": False,
              "elapsed_ms": int((time.perf_counter() - started) * 1000)},
         )
+        return
+
+    # Day 10：结构化研判完成后探测断连，客户端已停止则不再推帧/写挂起
+    if await _client_disconnected(request):
+        logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
         return
 
     citations = _strip_citations(outcome.citations)
@@ -202,6 +219,7 @@ async def stream_structured_triage(
     top_k: int,
     question: str | None = None,
     chaos_mode: str | None = None,
+    request: Request | None = None,
 ) -> AsyncIterator[str]:
     """Day 9：最外层统一兜底的结构化 SSE 生成器。
 
@@ -212,8 +230,16 @@ async def stream_structured_triage(
     """
     started = time.perf_counter()
     try:
-        async for frame in _stream_structured_frames(vuln, top_k, question, chaos_mode):
+        async for frame in _stream_structured_frames(
+            vuln, top_k, question, chaos_mode, request=request
+        ):
             yield frame
+    except asyncio.CancelledError:
+        # Day 10：客户端断开导致服务端任务被取消：INFO 简洁收尾，绝不刷异常堆栈
+        logger.info(
+            "SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id")
+        )
+        return
     except Exception:
         logger.exception(
             "结构化 SSE 流中途异常 cve_id=%s chaos_mode=%s",

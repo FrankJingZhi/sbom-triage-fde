@@ -114,6 +114,31 @@ export interface TriageResultFrame {
   degraded?: boolean;
 }
 
+/** hitl_pending 帧 proposal.vuln_meta（对齐后端 _VULN_META_KEYS / sbom_vulns 列） */
+export interface HitlVulnMeta {
+  id: number;
+  scan_id: string;
+  cve_id: string;
+  pkg_name: string;
+  installed_version: string;
+  fixed_version: string | null;
+  severity: string | null;
+  dep_scope: DepScope | null;
+  pkg_path: string | null;
+}
+
+/** hitl_pending 帧完整提案（对齐后端 proposal_json，Day 10 审批卡片预填数据源） */
+export interface HitlProposal {
+  triage_result: StructuredTriageResult;
+  vuln_meta: HitlVulnMeta;
+  citations: Citation[];
+  guardrail: 'low_similarity' | 'retry_exhausted' | null;
+  max_similarity: number;
+  llm_called: boolean;
+  retry_count: number;
+  degraded?: boolean;
+}
+
 /** hitl_pending 帧（Day 8 结构化流：高危升级 / VEX 豁免挂起人工审批） */
 export interface HitlPendingFrame {
   approval_id: string;
@@ -121,6 +146,44 @@ export interface HitlPendingFrame {
   trigger_reason: string;
   cve_id: string;
   package_name: string;
+  proposal: HitlProposal;
+}
+
+/** ===== Day 10：可编辑 HITL 审批卡片 / POST /api/hitl/approve ===== */
+
+export type HitlDecision = 'approved' | 'rejected';
+
+/** 审批请求体（对齐后端 HitlApproveRequest；覆写值优先落库） */
+export interface HitlApprovePayload {
+  approval_id: string;
+  decision: HitlDecision;
+  reviewer?: string;
+  override_action?: TriageAction;
+  override_fixed_version?: string;
+  review_comment?: string;
+}
+
+/** vuln_tickets 工单（对齐 backend/db/init.sql 与 approve 返回的 ticket 字段） */
+export interface HitlTicket {
+  id: number;
+  approval_id: string;
+  cve_id: string;
+  package_name: string;
+  final_action: TriageAction;
+  final_fixed_version: string | null;
+  vex_justification: string | null;
+  reviewer: string;
+  review_comment: string | null;
+  ticket_status: string;
+  created_at: string;
+}
+
+/** POST /api/hitl/approve 200 返回体 */
+export interface HitlApproveResponse {
+  approval_id: string;
+  status: HitlDecision;
+  ticket_id: number | null;
+  ticket: HitlTicket | null;
 }
 
 /** 标准 error 帧（Day 9 兜底帧带 code / retryable；旧帧仅 message） */

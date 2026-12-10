@@ -20,6 +20,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from fastapi import Request
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 from sqlalchemy import bindparam, text
@@ -209,6 +210,20 @@ def _safe_error_message(exc: Exception) -> str:
     return message[:300]
 
 
+async def _client_disconnected(request: Request | None) -> bool:
+    """Day 10：探测 SSE 客户端是否已断开（前端「停止生成」/ 关闭页面）。
+
+    request 为 None（单测 / 非 HTTP 调用方）时视为未断开；
+    探测自身异常一律按未断开处理，绝不影响主流程。
+    """
+    if request is None:
+        return False
+    try:
+        return await request.is_disconnected()
+    except Exception:
+        return False
+
+
 def _build_messages(
     vuln: dict[str, Any],
     citations: list[dict[str, Any]],
@@ -263,7 +278,11 @@ def _build_messages(
 
 
 async def _stream_triage_frames(
-    vuln: dict[str, Any], top_k: int, question: str | None, chaos_mode: str | None
+    vuln: dict[str, Any],
+    top_k: int,
+    question: str | None,
+    chaos_mode: str | None,
+    request: Request | None = None,
 ) -> AsyncIterator[str]:
     """内部帧生成器：meta -> citations -> delta* -> (error) -> done。
 
@@ -292,6 +311,11 @@ async def _stream_triage_frames(
 
     # Day 9：初始事件推完后的可控中途故障注入（开关关闭时 chaos_mode 恒为 None）
     maybe_raise_mid_stream(chaos_mode)
+
+    # Day 10：客户端已断开（前端停止生成）-> 优雅断流，不再检索/生成
+    if await _client_disconnected(request):
+        logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
+        return
 
     # 2. 合规向量检索：Embedding 与 SQL 均为同步实现，放入线程池避免阻塞事件循环
     citations: list[dict[str, Any]] = []
@@ -328,6 +352,11 @@ async def _stream_triage_frames(
         },
     )
 
+    # Day 10：检索完成后再次探测断连，避免向已断开的客户端继续调用 LLM
+    if await _client_disconnected(request):
+        logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
+        return
+
     # 3. delta：AsyncOpenAI 流式生成，逐 chunk 推送
     api_key = os.getenv("LLM_API_KEY", "")
     base_url = os.getenv("LLM_BASE_URL") or None
@@ -348,6 +377,13 @@ async def _stream_triage_frames(
                     temperature=0.2,
                 )
                 async for chunk in stream:
+                    # Day 10：逐 chunk 探测断连，客户端停止后立即终止生成循环
+                    if await _client_disconnected(request):
+                        logger.info(
+                            "SSE client disconnected, aborting stream (cve_id=%s)",
+                            vuln.get("cve_id"),
+                        )
+                        return
                     if not chunk.choices:
                         continue
                     delta = chunk.choices[0].delta
@@ -373,6 +409,7 @@ async def stream_triage(
     top_k: int,
     question: str | None = None,
     chaos_mode: str | None = None,
+    request: Request | None = None,
 ) -> AsyncIterator[str]:
     """Day 9：最外层统一兜底的 free-text SSE 生成器。
 
@@ -384,8 +421,16 @@ async def stream_triage(
     """
     started = time.perf_counter()
     try:
-        async for frame in _stream_triage_frames(vuln, top_k, question, chaos_mode):
+        async for frame in _stream_triage_frames(
+            vuln, top_k, question, chaos_mode, request=request
+        ):
             yield frame
+    except asyncio.CancelledError:
+        # Day 10：客户端断开导致服务端任务被取消：INFO 简洁收尾，绝不刷异常堆栈
+        logger.info(
+            "SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id")
+        )
+        return
     except Exception:
         logger.exception(
             "free-text SSE 流中途异常 cve_id=%s chaos_mode=%s",

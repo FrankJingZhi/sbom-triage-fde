@@ -209,9 +209,11 @@ def approve(db: Session, req: Any) -> dict[str, Any]:
     if isinstance(proposal, str):
         proposal = json.loads(proposal)
     triage_result = proposal.get("triage_result") or {}
-    vex_justification = (
-        triage_result.get("rationale") if final_action == "exempt_vex" else None
-    )
+    # Day 10：VEX 豁免理由优先取人工审批备注（可编辑卡片），未填写时回退 AI rationale
+    vex_justification = None
+    if final_action == "exempt_vex":
+        human_reason = (req.review_comment or "").strip()
+        vex_justification = human_reason or triage_result.get("rationale")
     try:
         ticket = db.execute(
             INSERT_TICKET_SQL,

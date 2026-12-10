@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { openTriageStream, TriageStreamError } from '../api/client'
+import HitlApprovalCard from './HitlApprovalCard'
 import type {
   Citation,
   HitlPendingFrame,
@@ -161,13 +162,20 @@ export default function TriagePanel({
   const [devChaos, setDevChaos] = useState<'' | 'http_500' | 'mid_stream_error'>('')
   const [devEndpoint, setDevEndpoint] = useState<'stream' | 'structured-stream'>('stream')
   const [running, setRunning] = useState(false)
+  // Day 10：手动停止生成的温和状态标识（绝不复用 Day 9 红色错误降级横幅）
+  const [stopped, setStopped] = useState(false)
   const [question, setQuestion] = useState('')
   const [askedQuestion, setAskedQuestion] = useState<string | null>(null)
   const answerRef = useRef<HTMLDivElement | null>(null)
+  // Day 10：当前活跃 SSE 请求的 AbortController（新请求/卸载时自动 abort 上一次）
+  const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     if (!request) return
+    // Day 10：发起新请求前先中断上一次未完成的流，防止流式文本串台
+    abortRef.current?.abort()
     const controller = new AbortController()
+    abortRef.current = controller
     setMeta(null)
     setCitations([])
     setAnswer('')
@@ -175,6 +183,7 @@ export default function TriagePanel({
     setStructured(null)
     setHitlPending(null)
     setDone(null)
+    setStopped(false)
     setRunning(true)
     if (request.question !== undefined) {
       setQuestion(request.question)
@@ -196,6 +205,8 @@ export default function TriagePanel({
     openTriageStream(
       payload,
       (frame) => {
+        // Day 10：已中断/已被替换的请求不再写入任何状态，防止旧流污染新会话
+        if (controller.signal.aborted || abortRef.current !== controller) return
         let payload: unknown
         try {
           payload = JSON.parse(frame.data)
@@ -248,15 +259,30 @@ export default function TriagePanel({
       },
     )
       .catch((err: unknown) => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted) {
+          // AbortError（手动停止 / 新请求替换 / 卸载）：严禁触发 Day 9 错误降级横幅；
+          // 仅当本 controller 仍是活跃请求时展示「已手动停止生成」并立即恢复输入
+          if (abortRef.current === controller) {
+            setStopped(true)
+            setRunning(false)
+          }
+          return
+        }
+        if (abortRef.current !== controller) return
         // 三类错误（离线断网 / HTTP 500 / 读流中断）统一转错误卡片，绝不清空左侧上下文
         setStreamError(toErrorCard(err))
       })
       .finally(() => {
-        if (!controller.signal.aborted) setRunning(false)
+        if (abortRef.current === controller && !controller.signal.aborted) {
+          setRunning(false)
+        }
       })
 
-    return () => controller.abort()
+    return () => {
+      // Day 10：组件卸载 / request 切换时自动中断未完成请求
+      controller.abort()
+      if (abortRef.current === controller) abortRef.current = null
+    }
   }, [request])
 
   // 流式输出时自动跟随滚动到底部
@@ -286,9 +312,21 @@ export default function TriagePanel({
             研判中…
           </span>
         )}
+        {running && (
+          <button
+            className='ml-auto rounded border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-600 hover:bg-rose-100'
+            title='中断当前流式请求（已生成内容与来源角标全部保留）'
+            onClick={() => abortRef.current?.abort()}
+          >
+            ■ 停止生成
+          </button>
+        )}
         {request && (
           <button
-            className='ml-auto rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 disabled:opacity-40'
+            className={
+              (running ? '' : 'ml-auto ') +
+              'rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 disabled:opacity-40'
+            }
             disabled={running}
             onClick={onRerun}
           >
@@ -424,11 +462,11 @@ export default function TriagePanel({
             )}
 
             {hitlPending && (
-              <div className='mb-2 rounded border border-sky-200 bg-sky-50 px-2 py-1.5 text-[11px] text-sky-800'>
-                已挂起人工审批（HITL）：
-                <span className='font-mono'>{hitlPending.approval_id}</span>
-                {' · '}
-                {hitlPending.trigger_reason}
+              <div className='mb-2'>
+                <HitlApprovalCard
+                  key={hitlPending.approval_id}
+                  pending={hitlPending}
+                />
               </div>
             )}
             {answer ? (
@@ -444,6 +482,11 @@ export default function TriagePanel({
             )}
             {running && answer && (
               <span className='ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-indigo-400 align-middle' />
+            )}
+            {stopped && !running && (
+              <div className='mt-2 inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-500'>
+                ⏹ 已手动停止生成 · 已接收正文与来源角标全部保留，可直接继续提问
+              </div>
             )}
           </div>
 

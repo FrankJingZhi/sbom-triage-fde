@@ -1,5 +1,7 @@
 import type {
   DepScope,
+  HitlApprovePayload,
+  HitlApproveResponse,
   TriageErrorKind,
   TriageStreamPayload,
   VulnListResponse,
@@ -103,4 +105,53 @@ export async function openTriageStream(
     const detail = err instanceof Error ? err.message : String(err);
     throw new TriageStreamError('stream', '流式传输中断：' + detail);
   }
+}
+
+/** ===== Day 10：HITL 审批提交 ===== */
+
+/** 409 重复审批冲突：卡片内温和提示并锁定表单，绝不走全局错误降级 */
+export class HitlConflictError extends Error {
+  readonly status = 409;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'HitlConflictError';
+  }
+}
+
+/** POST /api/hitl/approve：提交人工编辑后的最新字段值（后端覆写值优先落库）。
+ *
+ * - 200 -> HitlApproveResponse（含工单 ID 与最终落库版本）；
+ * - 409 -> HitlConflictError（该挂起单已处理，防重复提交）；
+ * - 其他非 2xx / 网络异常 -> 普通 Error，由卡片内联展示，不触发全局横幅。
+ */
+export async function approveHitl(
+  payload: HitlApprovePayload,
+): Promise<HitlApproveResponse> {
+  const res = await fetch(API_BASE_URL + '/api/hitl/approve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (res.status === 409) {
+    let detail = '该挂起单已处理，请勿重复提交';
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // 非 JSON 错误体，保留默认温和文案
+    }
+    throw new HitlConflictError(detail);
+  }
+  if (!res.ok) {
+    let detail = 'HTTP ' + res.status;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // 非 JSON 错误体，保留状态码描述
+    }
+    throw new Error('审批提交失败：' + detail);
+  }
+  return (await res.json()) as HitlApproveResponse;
 }

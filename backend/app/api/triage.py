@@ -8,7 +8,7 @@ Day 9：两个流式接口均支持可控故障注入（ENABLE_FAULT_INJECTION=t
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,7 @@ _SSE_HEADERS = {
 @router.post("/stream")
 def triage_stream(
     req: TriageRequest,
+    request: Request,
     db: Session = Depends(get_db),
     x_chaos_mode: str | None = Header(default=None, alias="X-Chaos-Mode"),
 ) -> StreamingResponse:
@@ -56,7 +57,7 @@ def triage_stream(
             ),
         )
     return StreamingResponse(
-        stream_triage(vuln, req.top_k, req.question, chaos_mode=chaos_mode),
+        stream_triage(vuln, req.top_k, req.question, chaos_mode=chaos_mode, request=request),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
@@ -65,6 +66,7 @@ def triage_stream(
 @router.post("/structured-stream")
 def triage_structured_stream(
     req: TriageRequest,
+    request: Request,
     db: Session = Depends(get_db),
     x_chaos_mode: str | None = Header(default=None, alias="X-Chaos-Mode"),
 ) -> StreamingResponse:
@@ -88,7 +90,9 @@ def triage_structured_stream(
             ),
         )
     return StreamingResponse(
-        stream_structured_triage(vuln, req.top_k, req.question, chaos_mode=chaos_mode),
+        stream_structured_triage(
+            vuln, req.top_k, req.question, chaos_mode=chaos_mode, request=request
+        ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
