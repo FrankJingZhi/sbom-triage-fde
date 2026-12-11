@@ -17,7 +17,7 @@ export function documentUrl(docName: string): string {
   return API_BASE_URL + '/api/documents/' + encodeURIComponent(docName);
 }
 
-/** GET /api/vulns（可选 dep_scope 过滤；scope_counts 始终为全量统计） */
+/** GET /api/vulns（可选 dep_scope 过滤；Day 12：scope_counts 为当前角色可见范围内的统计） */
 export async function fetchVulns(depScope?: DepScope): Promise<VulnListResponse> {
   const qs = depScope ? '?dep_scope=' + encodeURIComponent(depScope) : '';
   const res = await fetch(API_BASE_URL + '/api/vulns' + qs);

@@ -13,6 +13,8 @@ Embedding 后写入 compliance_parents / compliance_children。
 可选参数：
     --pdf PATH             仅入库指定 PDF（默认扫描 data/compliance/*.pdf）
     --no-header-inherit    关闭跨页续表表头自动继承（Before 复现丢表头故障用）
+    --tenant-id ID         Day 12：入库租户（默认 shared）
+    --classification CLS   Day 12：入库密级 public/internal_dev/internal_0day（默认 public）
 
 环境变量：
     EMBEDDING_API_KEY / EMBEDDING_BASE_URL / EMBEDDING_MODEL  向量化接口配置
@@ -58,6 +60,7 @@ _load_env_files()
 
 from sqlalchemy import text  # noqa: E402
 
+from app.access import VALID_CLASSIFICATIONS  # noqa: E402
 from app.db.session import SessionLocal  # noqa: E402
 from app.services.embedding import EmbeddingClient  # noqa: E402
 from app.services.parser import ParsedDocument, parse_compliance_pdf  # noqa: E402
@@ -66,15 +69,24 @@ DATA_DIR = REPO_ROOT / "data" / "compliance"
 
 # --- SQL：字段名与 backend/db/init.sql 的 DDL 严格一致 ---------------------
 # 幂等清理：compliance_children.parent_id 带 ON DELETE CASCADE，删父块即联动清理子块
-DELETE_DOC_SQL = text("DELETE FROM compliance_parents WHERE doc_name = :doc_name")
+# Day 12：按 (doc_name, tenant_id, classification) 清理，绝不误删其他租户/密级同名文档
+DELETE_DOC_SQL = text(
+    """
+    DELETE FROM compliance_parents
+    WHERE doc_name = :doc_name
+      AND tenant_id = :tenant_id
+      AND classification = :classification
+    """
+)
 
 INSERT_PARENT_SQL = text(
     """
     INSERT INTO compliance_parents
-        (doc_name, section_title, content_md, is_table, page_num, bbox)
+        (doc_name, section_title, content_md, is_table, page_num, bbox,
+         tenant_id, classification)
     VALUES
         (:doc_name, :section_title, :content_md, :is_table, :page_num,
-         CAST(:bbox AS jsonb))
+         CAST(:bbox AS jsonb), :tenant_id, :classification)
     RETURNING id
     """
 )
@@ -82,10 +94,11 @@ INSERT_PARENT_SQL = text(
 INSERT_CHILD_SQL = text(
     """
     INSERT INTO compliance_children
-        (parent_id, chunk_text, page_num, bbox, embedding)
+        (parent_id, chunk_text, page_num, bbox, embedding,
+         tenant_id, classification)
     VALUES
         (:parent_id, :chunk_text, :page_num, CAST(:bbox AS jsonb),
-         CAST(:embedding AS vector))
+         CAST(:embedding AS vector), :tenant_id, :classification)
     """
 )
 
@@ -95,8 +108,16 @@ def _vector_literal(vector: list[float]) -> str:
     return "[" + ",".join(repr(float(v)) for v in vector) + "]"
 
 
-def ingest_document(parsed: ParsedDocument, vectors: list[list[float]]) -> tuple[int, int]:
+def ingest_document(
+    parsed: ParsedDocument,
+    vectors: list[list[float]],
+    *,
+    tenant_id: str = "shared",
+    classification: str = "public",
+) -> tuple[int, int]:
     """单文档事务入库：先清理旧父子记录，再写入新记录；失败自动回滚。
+
+    Day 12：父表与子表同值写入 tenant_id / classification。
 
     Returns:
         (父块数, 子块数)
@@ -108,7 +129,14 @@ def ingest_document(parsed: ParsedDocument, vectors: list[list[float]]) -> tuple
         )
     # session.begin() 上下文：正常退出提交，异常自动回滚
     with SessionLocal() as session, session.begin():
-        session.execute(DELETE_DOC_SQL, {"doc_name": parsed.doc_name})
+        session.execute(
+            DELETE_DOC_SQL,
+            {
+                "doc_name": parsed.doc_name,
+                "tenant_id": tenant_id,
+                "classification": classification,
+            },
+        )
         parent_ids: list[int] = []
         for parent in parsed.parents:
             parent_id = session.execute(
@@ -120,6 +148,8 @@ def ingest_document(parsed: ParsedDocument, vectors: list[list[float]]) -> tuple
                     "is_table": parent.is_table,
                     "page_num": parent.page_num,
                     "bbox": json.dumps(parent.bbox),
+                    "tenant_id": tenant_id,
+                    "classification": classification,
                 },
             ).scalar_one()
             parent_ids.append(parent_id)
@@ -132,6 +162,8 @@ def ingest_document(parsed: ParsedDocument, vectors: list[list[float]]) -> tuple
                     "page_num": child.page_num,
                     "bbox": json.dumps(child.bbox),
                     "embedding": _vector_literal(vector),
+                    "tenant_id": tenant_id,
+                    "classification": classification,
                 },
             )
     return len(parent_ids), len(vectors)
@@ -149,6 +181,17 @@ def main() -> None:
         "--no-header-inherit",
         action="store_true",
         help="关闭跨页续表表头自动继承（Before 复现版）；缺省开启继承（After 修复版）",
+    )
+    ap.add_argument(
+        "--tenant-id",
+        default="shared",
+        help="Day 12：入库租户（默认 shared）",
+    )
+    ap.add_argument(
+        "--classification",
+        default="public",
+        choices=list(VALID_CLASSIFICATIONS),
+        help="Day 12：入库密级（默认 public）",
     )
     args = ap.parse_args()
 
@@ -168,7 +211,10 @@ def main() -> None:
 
     total_parents = 0
     total_children = 0
-    print(f"发现 {len(pdf_files)} 份合规 PDF，模型={client.model}，维度={client.dimensions}")
+    print(
+        f"发现 {len(pdf_files)} 份合规 PDF，模型={client.model}，维度={client.dimensions}，"
+        f"tenant_id={args.tenant_id}，classification={args.classification}"
+    )
 
     for pdf_path in pdf_files:
         parsed = parse_compliance_pdf(
@@ -183,7 +229,10 @@ def main() -> None:
             )
         # 向量化放在数据库事务之外，避免长事务占用连接
         vectors = client.embed_texts([c.chunk_text for c in parsed.children])
-        n_parents, n_children = ingest_document(parsed, vectors)
+        n_parents, n_children = ingest_document(
+            parsed, vectors,
+            tenant_id=args.tenant_id, classification=args.classification,
+        )
         total_parents += n_parents
         total_children += n_children
         ocr_desc = (

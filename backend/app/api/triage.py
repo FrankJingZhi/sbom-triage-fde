@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.access import reject_forged_scope_params, resolve_access_scope
 from app.auth import CurrentUser, get_current_user, log_auth_context
 from app.db.session import get_db
 from app.schemas.triage import TriageRequest
@@ -23,7 +24,12 @@ from app.services.chaos import (
 from app.services.triage import fetch_vuln, stream_triage
 from app.services.triage_sse import stream_structured_triage
 
-router = APIRouter(prefix="/api/v1/triage", tags=["triage"])
+# Day 12：研判接口一律拒绝客户端伪造 tenant_id / classification（403）
+router = APIRouter(
+    prefix="/api/v1/triage",
+    tags=["triage"],
+    dependencies=[Depends(reject_forged_scope_params)],
+)
 
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -46,11 +52,12 @@ def triage_stream(
     SSE 生成器内部自行管理检索会话与异步 LLM 流。
     """
     log_auth_context(current_user, path=request.url.path)
+    scope = resolve_access_scope(current_user)
     chaos_mode = resolve_chaos_mode(x_chaos_mode)
     if chaos_mode == CHAOS_HTTP_500:
         # 建流前直接返回干净 500 JSON（不含 traceback）
         return chaos_http_500_response()
-    vuln = fetch_vuln(db, req.scan_id, req.cve_id, req.vuln_id)
+    vuln = fetch_vuln(db, req.scan_id, req.cve_id, req.vuln_id, scope)
     if vuln is None:
         raise HTTPException(
             status_code=404,
@@ -60,7 +67,10 @@ def triage_stream(
             ),
         )
     return StreamingResponse(
-        stream_triage(vuln, req.top_k, req.question, chaos_mode=chaos_mode, request=request),
+        stream_triage(
+            vuln, req.top_k, req.question,
+            chaos_mode=chaos_mode, request=request, scope=scope,
+        ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
@@ -82,10 +92,11 @@ def triage_structured_stream(
     Day 9：0-day 重试耗尽时 triage_result 帧带 degraded=true 的 manual_review。
     """
     log_auth_context(current_user, path=request.url.path)
+    scope = resolve_access_scope(current_user)
     chaos_mode = resolve_chaos_mode(x_chaos_mode)
     if chaos_mode == CHAOS_HTTP_500:
         return chaos_http_500_response()
-    vuln = fetch_vuln(db, req.scan_id, req.cve_id, req.vuln_id)
+    vuln = fetch_vuln(db, req.scan_id, req.cve_id, req.vuln_id, scope)
     if vuln is None:
         raise HTTPException(
             status_code=404,
@@ -96,7 +107,8 @@ def triage_structured_stream(
         )
     return StreamingResponse(
         stream_structured_triage(
-            vuln, req.top_k, req.question, chaos_mode=chaos_mode, request=request
+            vuln, req.top_k, req.question,
+            chaos_mode=chaos_mode, request=request, scope=scope,
         ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,

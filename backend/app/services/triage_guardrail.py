@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.access import GLOBAL_AUDIT_SCOPE, AccessScope
 from app.schemas.triage import VulnTriageResult
 from app.services.embedding import get_embedding_client
 from app.services.structured_triage import run_structured_triage
@@ -54,7 +55,16 @@ VALID_VERSIONS_SQL = text(
     """
 )
 
-FETCH_RAW_JSON_SQL = text("SELECT raw_json FROM sbom_vulns WHERE id = :vuln_id")
+# Day 12：raw_json 回查同样强制租户/密级硬过滤（scope 参数由调用链传入）
+FETCH_RAW_JSON_SQL = text(
+    """
+    SELECT raw_json FROM sbom_vulns
+    WHERE id = :vuln_id
+      AND classification = ANY(:allowed_classifications)
+      AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+           OR tenant_id = ANY(:allowed_tenants))
+    """
+)
 
 
 def _normalize_version(version: str) -> str:
@@ -108,9 +118,17 @@ def _ecosystem_from_raw(raw_json: Any) -> str:
     return "npm"
 
 
-def ecosystem_for_vuln(db: Session, vuln: dict[str, Any]) -> str:
-    """按 sbom_vulns.raw_json 的 PURL 判定漏洞所属生态（npm / pypi / ...）。"""
-    row = db.execute(FETCH_RAW_JSON_SQL, {"vuln_id": vuln["id"]}).first()
+def ecosystem_for_vuln(
+    db: Session, vuln: dict[str, Any], scope: AccessScope | None = None
+) -> str:
+    """按 sbom_vulns.raw_json 的 PURL 判定漏洞所属生态（npm / pypi / ...）。
+
+    Day 12：SQL 带租户/密级硬过滤；scope=None 仅供离线脚本走全局审计视角。
+    """
+    scope = scope or GLOBAL_AUDIT_SCOPE
+    row = db.execute(
+        FETCH_RAW_JSON_SQL, {"vuln_id": vuln["id"], **scope.sql_params()}
+    ).first()
     return _ecosystem_from_raw(row[0] if row is not None else None)
 
 
@@ -186,7 +204,8 @@ def run_guarded_triage(
     *,
     llm_runner: Callable[..., VulnTriageResult] | None = None,
     embedding_client: Any | None = None,
-    retriever: Callable[[list[float], int], list[dict[str, Any]]] | None = None,
+    retriever: Callable[..., list[dict[str, Any]]] | None = None,
+    scope: AccessScope | None = None,
 ) -> GuardedTriageOutcome:
     """带两道确定性护栏的结构化研判入口。
 
@@ -194,7 +213,12 @@ def run_guarded_triage(
       升级版本经 pkg_registry_index 离线硬校验；
     - 纯外部无关问题（如菜谱/球赛）：仅提供 question 时以 question 为
       检索 Query，最高相似度必然 < 0.72，触发代码级短路，llm_called=False。
+
+    Day 12：scope 为用户权限范围（HTTP 链路必传）；检索/回查 SQL 全部
+    带租户/密级硬过滤，过滤后零召回同样触发低相似度短路（llm_called=False）。
+    scope=None 仅供离线脚本走全局审计视角。
     """
+    scope = scope or GLOBAL_AUDIT_SCOPE
     # 1. 检索 Query：有追问时围绕追问检索（库外无关问题在此暴露低相似度）
     if question and question.strip():
         query = question.strip()
@@ -202,7 +226,7 @@ def run_guarded_triage(
         query = build_query(vuln)
     client = embedding_client or get_embedding_client()
     query_vec = client.embed_query(query)
-    citations = (retriever or retrieve_citations)(query_vec, top_k)
+    citations = (retriever or retrieve_citations)(query_vec, top_k, scope)
     max_similarity = max((float(c["similarity"]) for c in citations), default=0.0)
 
     # 2. 护栏一：低相似度代码级短路，严禁调用 LLM / Instructor
@@ -236,7 +260,7 @@ def run_guarded_triage(
         )
 
     # 3. 护栏二：离线版本硬校验上下文 + Instructor max_retries=3
-    ecosystem = ecosystem_for_vuln(db, vuln)
+    ecosystem = ecosystem_for_vuln(db, vuln, scope)
     validation_context = {
         "ecosystem": ecosystem,
         "check_version_exists": lambda eco, pkg, ver: check_version_exists(db, eco, pkg, ver),

@@ -107,7 +107,7 @@ def mocked_llm(monkeypatch, seeded):
         "content_md": "HIGH 及以上级别漏洞须升级至官方修复版本；VEX 豁免须经安全审批。",
         "content_preview": "HIGH 及以上级别漏洞须升级至官方修复版本。", "index": 1,
     }
-    monkeypatch.setattr(triage_guardrail, "retrieve_citations", lambda vec, k: [dict(citation)])
+    monkeypatch.setattr(triage_guardrail, "retrieve_citations", lambda vec, k, scope=None: [dict(citation)])
     monkeypatch.setenv("LLM_API_KEY", "test-key")
     monkeypatch.setenv("LLM_MODEL", "test-model")
     return state

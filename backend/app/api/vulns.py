@@ -16,20 +16,37 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.access import reject_forged_scope_params, resolve_access_scope
 from app.auth import CurrentUser, get_current_user, log_auth_context
 from app.db.session import get_db
 
-router = APIRouter(prefix="/api/vulns", tags=["vulns"])
+# Day 12：漏洞查询一律拒绝客户端伪造 tenant_id / classification（403）
+router = APIRouter(
+    prefix="/api/vulns",
+    tags=["vulns"],
+    dependencies=[Depends(reject_forged_scope_params)],
+)
 
 _DEP_SCOPES = ("runtime_direct", "runtime_transitive", "dev_only")
 
-# 列名与 init.sql 严格一致，全部参数绑定
+# 列名与 init.sql 严格一致，全部参数绑定。
+# Day 12：列表与统计 SQL 均强制租户/密级硬过滤（统计口径 = 当前用户可见范围，
+# 绝不让 scope_counts 泄露越权数据的存在性）。
+_SCOPE_FILTER = """
+      AND classification = ANY(:allowed_classifications)
+      AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+           OR tenant_id = ANY(:allowed_tenants))
+"""
+
 LIST_VULNS_SQL = text(
     """
     SELECT id, scan_id, cve_id, pkg_name, installed_version, fixed_version,
            severity, pkg_path, dep_scope, raw_json
     FROM sbom_vulns
     WHERE (CAST(:dep_scope AS text) IS NULL OR dep_scope = :dep_scope)
+    """
+    + _SCOPE_FILTER
+    + """
     ORDER BY id
     """
 )
@@ -38,6 +55,10 @@ COUNT_BY_SCOPE_SQL = text(
     """
     SELECT dep_scope, COUNT(*) AS cnt
     FROM sbom_vulns
+    WHERE TRUE
+    """
+    + _SCOPE_FILTER
+    + """
     GROUP BY dep_scope
     """
 )
@@ -93,16 +114,23 @@ def list_vulns(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """漏洞列表 + 全量 dep_scope 去噪统计（统计不受过滤影响，供前端 Tab 展示）。"""
+    """漏洞列表 + dep_scope 去噪统计（Day 12：均限当前用户可见范围）。
+
+    dep_scope Tab 统计不受 dep_scope 筛选影响，但严格受租户/密级硬过滤约束，
+    绝不统计/暴露越权数据。
+    """
     log_auth_context(current_user, path=request.url.path)
     if dep_scope is not None and dep_scope not in _DEP_SCOPES:
         raise HTTPException(
             status_code=422,
             detail=f"dep_scope 仅支持 {'/'.join(_DEP_SCOPES)}",
         )
-    rows = db.execute(LIST_VULNS_SQL, {"dep_scope": dep_scope}).mappings().all()
+    access = resolve_access_scope(current_user).sql_params()
+    rows = db.execute(
+        LIST_VULNS_SQL, {"dep_scope": dep_scope, **access}
+    ).mappings().all()
     scope_counts = {scope: 0 for scope in _DEP_SCOPES}
-    for row in db.execute(COUNT_BY_SCOPE_SQL).mappings().all():
+    for row in db.execute(COUNT_BY_SCOPE_SQL, access).mappings().all():
         scope = row["dep_scope"]
         if scope in scope_counts:
             scope_counts[scope] = int(row["cnt"])

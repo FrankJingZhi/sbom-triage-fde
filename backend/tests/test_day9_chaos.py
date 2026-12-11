@@ -161,7 +161,7 @@ def _parse_sse(body: str) -> list[tuple[str, dict]]:
 def test_zero_day_max_retries_degrades_to_manual_review(monkeypatch, caplog):
     mock_openai = _mock_instructor(monkeypatch, FAKE_VERSIONS)
     # 离线库中该包无任何候选版本（0-day 无安全修复版本）
-    monkeypatch.setattr(triage_guardrail, "ecosystem_for_vuln", lambda db, vuln: "npm")
+    monkeypatch.setattr(triage_guardrail, "ecosystem_for_vuln", lambda db, vuln, scope=None: "npm")
     monkeypatch.setattr(triage_guardrail, "check_version_exists", lambda db, eco, pkg, ver: False)
     monkeypatch.setattr(triage_guardrail, "get_valid_versions", lambda db, eco, pkg: [])
     # HITL 挂起入库一旦被调用即判失败（降级结果绝不允许触发建单/审批链路）
@@ -174,7 +174,7 @@ def test_zero_day_max_retries_degrades_to_manual_review(monkeypatch, caplog):
             MagicMock(),
             vuln,
             embedding_client=_embedding_mock(),
-            retriever=lambda vec, top_k: [_citation()],
+            retriever=lambda vec, top_k, scope=None: [_citation()],
         )
 
     # 降级结果：manual_review（对齐 VulnTriageResult.action 枚举），无虚构版本
@@ -355,7 +355,7 @@ def test_zero_day_structured_stream_writes_no_tickets(
     monkeypatch.setattr(triage_guardrail, "get_embedding_client", _embedding_mock)
     monkeypatch.setattr(
         triage_guardrail, "retrieve_citations",
-        lambda vec, k: [_citation(seeded.parent_id)],
+        lambda vec, k, scope=None: [_citation(seeded.parent_id)],
     )
 
     client = TestClient(app, headers=auth_headers)

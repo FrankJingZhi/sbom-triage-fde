@@ -26,6 +26,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
+from app.access import GLOBAL_AUDIT_SCOPE, AccessScope
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.embedding import EMBEDDING_DIMENSIONS, get_embedding_client
@@ -48,6 +49,19 @@ _SCOPE_DESC: dict[str, str] = {
 }
 
 # --- SQL：列名与 backend/db/init.sql 严格一致，全部参数绑定 -----------------
+# Day 12：租户/密级硬过滤片段（scope 为 None 表示全局审计视角，不限制 tenant_id）
+_TENANT_FILTER = (
+    " AND (CAST(:allowed_tenants AS varchar[]) IS NULL"
+    " OR {alias}tenant_id = ANY(:allowed_tenants))"
+)
+
+
+def _scope_filter(alias: str = "") -> str:
+    """按 scope 生成硬过滤片段：密级必过滤；非全局审计员同时过滤租户。"""
+    clause = f" AND {alias}classification = ANY(:allowed_classifications)"
+    return clause + _TENANT_FILTER.format(alias=alias)
+
+
 FETCH_VULN_BY_ID_SQL = text(
     """
     SELECT id, scan_id, cve_id, pkg_name, installed_version, fixed_version,
@@ -55,6 +69,7 @@ FETCH_VULN_BY_ID_SQL = text(
     FROM sbom_vulns
     WHERE id = :vuln_id AND scan_id = :scan_id
     """
+    + _scope_filter()
 )
 
 FETCH_VULN_BY_CVE_SQL = text(
@@ -63,30 +78,39 @@ FETCH_VULN_BY_CVE_SQL = text(
            severity, pkg_path, dep_scope
     FROM sbom_vulns
     WHERE scan_id = :scan_id AND cve_id = :cve_id
+    """
+    + _scope_filter()
+    + """
     ORDER BY id
     LIMIT 1
     """
 )
 
-# 子块向量检索：余弦距离升序，similarity = 1 - 距离；禁止嵌套子查询
+# 子块向量检索：余弦距离升序，similarity = 1 - 距离；禁止嵌套子查询。
+# Day 12：租户/密级过滤为平铺 WHERE 谓词（不套子查询，不阻断 HNSW 索引）。
 SEARCH_CHILDREN_SQL = text(
     """
-    SELECT parent_id,
-           1 - (embedding <=> CAST(:qvec AS vector(1024))) AS similarity
-    FROM compliance_children
-    WHERE embedding IS NOT NULL
-    ORDER BY embedding <=> CAST(:qvec AS vector(1024)) ASC
+    SELECT c.parent_id,
+           1 - (c.embedding <=> CAST(:qvec AS vector(1024))) AS similarity
+    FROM compliance_children c
+    WHERE c.embedding IS NOT NULL
+    """
+    + _scope_filter("c.")
+    + """
+    ORDER BY c.embedding <=> CAST(:qvec AS vector(1024)) ASC
     LIMIT :top_k
     """
 )
 
-# 父块回查：expanding 绑定参数，避免 SQL 拼接
+# 父块回查：expanding 绑定参数，避免 SQL 拼接。
+# Day 12：父表保持与子表相同的租户/密级过滤，防止父子状态不一致导致越权带出。
 FETCH_PARENTS_SQL = text(
     """
     SELECT id, doc_name, section_title, content_md, is_table, page_num, bbox
     FROM compliance_parents
     WHERE id IN :parent_ids
     """
+    + _scope_filter()
 ).bindparams(bindparam("parent_ids", expanding=True))
 
 # 单个父块 content_md 进入 Prompt 的最大字符数（控制上下文规模）
@@ -96,16 +120,27 @@ _PREVIEW_LIMIT = 200
 
 
 def fetch_vuln(
-    db: Session, scan_id: str, cve_id: str | None, vuln_id: int | None
+    db: Session,
+    scan_id: str,
+    cve_id: str | None,
+    vuln_id: int | None,
+    scope: AccessScope | None = None,
 ) -> dict[str, Any] | None:
-    """在 sbom_vulns 中定位漏洞：vuln_id 优先，否则按 cve_id 取最早一条。"""
+    """在 sbom_vulns 中定位漏洞：vuln_id 优先，否则按 cve_id 取最早一条。
+
+    Day 12：SQL 强制租户/密级硬过滤；scope=None 仅供离线脚本走全局审计视角，
+    HTTP 路由必须传入 resolve_access_scope(current_user)。
+    """
+    scope = scope or GLOBAL_AUDIT_SCOPE
     if vuln_id is not None:
         row = db.execute(
-            FETCH_VULN_BY_ID_SQL, {"vuln_id": vuln_id, "scan_id": scan_id}
+            FETCH_VULN_BY_ID_SQL,
+            {"vuln_id": vuln_id, "scan_id": scan_id, **scope.sql_params()},
         ).mappings().first()
     else:
         row = db.execute(
-            FETCH_VULN_BY_CVE_SQL, {"scan_id": scan_id, "cve_id": cve_id}
+            FETCH_VULN_BY_CVE_SQL,
+            {"scan_id": scan_id, "cve_id": cve_id, **scope.sql_params()},
         ).mappings().first()
     return dict(row) if row is not None else None
 
@@ -148,16 +183,23 @@ def _vector_literal(vector: list[float]) -> str:
     return "[" + ",".join(repr(float(v)) for v in vector) + "]"
 
 
-def retrieve_citations(query_vec: list[float], top_k: int) -> list[dict[str, Any]]:
+def retrieve_citations(
+    query_vec: list[float],
+    top_k: int,
+    scope: AccessScope | None = None,
+) -> list[dict[str, Any]]:
     """子块向量检索 + 父块聚合去重 + 回查完整父块内容。
 
     同一 parent_id 保留最高 similarity；结果按 similarity 降序。
+    Day 12：子块与父块回查 SQL 均强制租户/密级硬过滤（scope=None 仅供
+    离线脚本走全局审计视角，HTTP 链路必须传入用户权限范围）。
     本函数为同步阻塞实现，调用方需放入线程池执行。
     """
+    scope = scope or GLOBAL_AUDIT_SCOPE
     with SessionLocal() as session:
         rows = session.execute(
             SEARCH_CHILDREN_SQL,
-            {"qvec": _vector_literal(query_vec), "top_k": top_k},
+            {"qvec": _vector_literal(query_vec), "top_k": top_k, **scope.sql_params()},
         ).mappings().all()
         # 按 parent_id 聚合：同一父块保留最高 similarity
         best_similarity: dict[int, float] = {}
@@ -169,7 +211,8 @@ def retrieve_citations(query_vec: list[float], top_k: int) -> list[dict[str, Any
         if not best_similarity:
             return []
         parents = session.execute(
-            FETCH_PARENTS_SQL, {"parent_ids": list(best_similarity)}
+            FETCH_PARENTS_SQL,
+            {"parent_ids": list(best_similarity), **scope.sql_params()},
         ).mappings().all()
 
     citations: list[dict[str, Any]] = []
@@ -283,6 +326,7 @@ async def _stream_triage_frames(
     question: str | None,
     chaos_mode: str | None,
     request: Request | None = None,
+    scope: AccessScope | None = None,
 ) -> AsyncIterator[str]:
     """内部帧生成器：meta -> citations -> delta* -> (error) -> done。
 
@@ -293,7 +337,7 @@ async def _stream_triage_frames(
     citation_count = 0
 
     # 1. meta：漏洞详情 + 降噪提示
-    scope = vuln.get("dep_scope") or ""
+    dep_scope = vuln.get("dep_scope") or ""
     yield _sse_frame(
         "meta",
         {
@@ -305,7 +349,7 @@ async def _stream_triage_frames(
             "fixed_version": vuln.get("fixed_version"),
             "severity": vuln["severity"],
             "dep_scope": vuln.get("dep_scope"),
-            "denoise_hint": _DENOISE_HINTS.get(scope, _DEFAULT_DENOISE_HINT),
+            "denoise_hint": _DENOISE_HINTS.get(dep_scope, _DEFAULT_DENOISE_HINT),
         },
     )
 
@@ -327,7 +371,9 @@ async def _stream_triage_frames(
         assert len(query_vec) == EMBEDDING_DIMENSIONS, (
             f"查询向量维度异常：期望 {EMBEDDING_DIMENSIONS}，实际 {len(query_vec)}"
         )
-        citations = await asyncio.to_thread(retrieve_citations, query_vec, top_k)
+        citations = await asyncio.to_thread(
+            retrieve_citations, query_vec, top_k, scope or GLOBAL_AUDIT_SCOPE
+        )
         citation_count = len(citations)
     except Exception as exc:
         yield _sse_frame("error", {"message": f"合规检索失败：{_safe_error_message(exc)}"})
@@ -355,6 +401,49 @@ async def _stream_triage_frames(
     # Day 10：检索完成后再次探测断连，避免向已断开的客户端继续调用 LLM
     if await _client_disconnected(request):
         logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
+        return
+
+    # Day 12：沿用 Day 7 护栏——权限过滤后召回 0 条时严禁调用 LLM，
+    # 直接降级转 manual_review / 拒答，日志明确记录 llm_called=False。
+    if not citations:
+        logger.warning(
+            json.dumps(
+                {
+                    "event": "GUARDRAIL_ZERO_RECALL_NO_LLM",
+                    "cve_id": vuln.get("cve_id"),
+                    "pkg_name": vuln.get("pkg_name"),
+                    "citation_count": 0,
+                    "action": "manual_review",
+                    "llm_called": False,
+                    "reason": (
+                        "租户/密级硬过滤后合规知识库召回 0 条，"
+                        "无合规依据，代码级拒答（未调用大模型），转人工复核"
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        )
+        yield _sse_frame(
+            "error",
+            {
+                "code": "GUARDRAIL_ZERO_RECALL",
+                "action": "manual_review",
+                "llm_called": False,
+                "message": (
+                    "权限范围内未召回任何合规条款，已代码级拒答（未调用大模型），"
+                    "请转人工复核后再行研判。"
+                ),
+            },
+        )
+        yield _sse_frame(
+            "done",
+            {
+                "citation_count": 0,
+                "model": model,
+                "llm_called": False,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            },
+        )
         return
 
     # 3. delta：AsyncOpenAI 流式生成，逐 chunk 推送
@@ -410,6 +499,7 @@ async def stream_triage(
     question: str | None = None,
     chaos_mode: str | None = None,
     request: Request | None = None,
+    scope: AccessScope | None = None,
 ) -> AsyncIterator[str]:
     """Day 9：最外层统一兜底的 free-text SSE 生成器。
 
@@ -422,7 +512,7 @@ async def stream_triage(
     started = time.perf_counter()
     try:
         async for frame in _stream_triage_frames(
-            vuln, top_k, question, chaos_mode, request=request
+            vuln, top_k, question, chaos_mode, request=request, scope=scope
         ):
             yield frame
     except asyncio.CancelledError:

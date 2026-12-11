@@ -29,6 +29,7 @@ from typing import Any
 
 from fastapi import Request
 
+from app.access import AccessScope
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.hitl import create_pending_approval, should_require_hitl
@@ -51,11 +52,17 @@ _VULN_META_KEYS = (
 
 
 def _run_guarded_sync(
-    vuln: dict[str, Any], question: str | None, top_k: int
+    vuln: dict[str, Any],
+    question: str | None,
+    top_k: int,
+    scope: AccessScope | None = None,
 ) -> GuardedTriageOutcome:
-    """同步执行 Day 7 护栏结构化研判（独立会话），供线程池调用。"""
+    """同步执行 Day 7 护栏结构化研判（独立会话），供线程池调用。
+
+    Day 12：scope 为用户权限范围，检索/回查 SQL 强制租户/密级硬过滤。
+    """
     with SessionLocal() as session:
-        return run_guarded_triage(session, vuln, question, top_k)
+        return run_guarded_triage(session, vuln, question, top_k, scope=scope)
 
 
 def _insert_pending_sync(
@@ -91,13 +98,14 @@ async def _stream_structured_frames(
     question: str | None,
     chaos_mode: str | None,
     request: Request | None = None,
+    scope: AccessScope | None = None,
 ) -> AsyncIterator[str]:
     """内部帧生成器：meta -> citations -> triage_result -> (hitl_pending) -> done。"""
     started = time.perf_counter()
     model = os.getenv("LLM_MODEL", "")
 
     # 1. meta：与 free-text 流一致的漏洞详情 + 降噪提示
-    scope = vuln.get("dep_scope") or ""
+    dep_scope = vuln.get("dep_scope") or ""
     yield _sse_frame(
         "meta",
         {
@@ -109,7 +117,7 @@ async def _stream_structured_frames(
             "fixed_version": vuln.get("fixed_version"),
             "severity": vuln["severity"],
             "dep_scope": vuln.get("dep_scope"),
-            "denoise_hint": _DENOISE_HINTS.get(scope, _DEFAULT_DENOISE_HINT),
+            "denoise_hint": _DENOISE_HINTS.get(dep_scope, _DEFAULT_DENOISE_HINT),
         },
     )
 
@@ -123,7 +131,9 @@ async def _stream_structured_frames(
 
     # 2. Day 7 护栏结构化研判（含低相似度短路 + 离线版本硬校验），放入线程池
     try:
-        outcome = await asyncio.to_thread(_run_guarded_sync, vuln, question, top_k)
+        outcome = await asyncio.to_thread(
+            _run_guarded_sync, vuln, question, top_k, scope
+        )
     except Exception as exc:
         logger.exception("结构化研判执行失败 cve_id=%s", vuln.get("cve_id"))
         yield _sse_frame("error", {"message": f"结构化研判失败：{_safe_error_message(exc)}"})
@@ -220,6 +230,7 @@ async def stream_structured_triage(
     question: str | None = None,
     chaos_mode: str | None = None,
     request: Request | None = None,
+    scope: AccessScope | None = None,
 ) -> AsyncIterator[str]:
     """Day 9：最外层统一兜底的结构化 SSE 生成器。
 
@@ -231,7 +242,7 @@ async def stream_structured_triage(
     started = time.perf_counter()
     try:
         async for frame in _stream_structured_frames(
-            vuln, top_k, question, chaos_mode, request=request
+            vuln, top_k, question, chaos_mode, request=request, scope=scope
         ):
             yield frame
     except asyncio.CancelledError:

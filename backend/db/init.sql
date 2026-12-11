@@ -13,7 +13,12 @@ CREATE TABLE IF NOT EXISTS compliance_parents (
     is_table      BOOLEAN DEFAULT FALSE,        -- 是否为表格块
     page_num      INT NOT NULL,                 -- 所在页码（1 起）
     bbox          JSONB NOT NULL,               -- 页面坐标包围盒
-    created_at    TIMESTAMPTZ DEFAULT NOW()
+    -- Day 12：租户/密级安全隔离字段（存量默认 shared/public，密级枚举见 CHECK）
+    tenant_id      VARCHAR(64) NOT NULL DEFAULT 'shared',
+    classification VARCHAR(32) NOT NULL DEFAULT 'public',
+    created_at    TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT chk_compliance_parents_classification
+        CHECK (classification IN ('public', 'internal_dev', 'internal_0day'))
 );
 
 -- 合规规范子块表：父块切分后的检索粒度 chunk，带向量列
@@ -25,7 +30,12 @@ CREATE TABLE IF NOT EXISTS compliance_children (
     bbox       JSONB NOT NULL,
     -- 向量维度默认 1024（如 bge-m3）；若改用 OpenAI text-embedding-3-small 等模型可改为 1536
     embedding  vector(1024),
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    -- Day 12：租户/密级安全隔离字段（与父表保持一致，入库侧同值写入）
+    tenant_id      VARCHAR(64) NOT NULL DEFAULT 'shared',
+    classification VARCHAR(32) NOT NULL DEFAULT 'public',
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT chk_compliance_children_classification
+        CHECK (classification IN ('public', 'internal_dev', 'internal_0day'))
 );
 
 -- 子块向量 HNSW 索引（余弦距离）
@@ -44,12 +54,25 @@ CREATE TABLE IF NOT EXISTS sbom_vulns (
     pkg_path          TEXT,                     -- 组件引入路径
     dep_scope         TEXT,                     -- 依赖范围（direct/transitive/dev 等）
     raw_json          JSONB NOT NULL,           -- 扫描器原始 JSON
-    created_at        TIMESTAMPTZ DEFAULT NOW()
+    -- Day 12：租户/密级安全隔离字段（存量默认 shared/public）
+    tenant_id         VARCHAR(64) NOT NULL DEFAULT 'shared',
+    classification    VARCHAR(32) NOT NULL DEFAULT 'public',
+    created_at        TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT chk_sbom_vulns_classification
+        CHECK (classification IN ('public', 'internal_dev', 'internal_0day'))
 );
 
 -- 常用查询的 B-Tree 索引
 CREATE INDEX IF NOT EXISTS idx_sbom_vulns_cve_id ON sbom_vulns (cve_id);
 CREATE INDEX IF NOT EXISTS idx_sbom_vulns_scan_id ON sbom_vulns (scan_id);
+
+-- Day 12：(tenant_id, classification) B-Tree 复合索引（租户/密级硬过滤加速）
+CREATE INDEX IF NOT EXISTS idx_compliance_parents_tenant_classification
+    ON compliance_parents (tenant_id, classification);
+CREATE INDEX IF NOT EXISTS idx_compliance_children_tenant_classification
+    ON compliance_children (tenant_id, classification);
+CREATE INDEX IF NOT EXISTS idx_sbom_vulns_tenant_classification
+    ON sbom_vulns (tenant_id, classification);
 
 -- 离线包版本索引表：记录各生态注册表中真实存在的包版本，
 -- 供研判时校验 LLM 推荐升级版本是否真实存在（防幻觉版本号）

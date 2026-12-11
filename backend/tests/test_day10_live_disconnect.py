@@ -115,7 +115,18 @@ def test_live_client_disconnect_stops_generation_and_logs(
     emb = MagicMock()
     emb.embed_query.return_value = [0.0] * 1024
     monkeypatch.setattr(triage_service, "get_embedding_client", lambda: emb)
-    monkeypatch.setattr(triage_service, "retrieve_citations", lambda vec, k: [])
+    # Day 12：零召回护栏会直接拒答不进 LLM；断流测试需非空 citations 进入生成阶段
+    _citation = {
+        "parent_id": 1, "similarity": 0.9,
+        "doc_name": "Day10断流测试规范（模拟）", "section_title": "3.2 处置规则",
+        "page_num": 1, "bbox": [0.0, 0.0, 1.0, 1.0], "is_table": False,
+        "content_md": "HIGH 及以上级别漏洞须升级至官方修复版本（模拟条款）。",
+        "content_preview": "HIGH 及以上级别漏洞须升级至官方修复版本。", "index": 1,
+    }
+    monkeypatch.setattr(
+        triage_service, "retrieve_citations",
+        lambda vec, k, scope=None: [dict(_citation)],
+    )
     monkeypatch.setenv("LLM_API_KEY", "test-key")
     monkeypatch.setenv("LLM_MODEL", "test-model")
 

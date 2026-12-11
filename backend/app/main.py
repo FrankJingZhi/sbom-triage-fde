@@ -30,6 +30,7 @@ from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
+from app.api.compliance import router as compliance_router  # noqa: E402
 from app.api.documents import router as documents_router  # noqa: E402
 from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
@@ -60,6 +61,8 @@ app.include_router(documents_router)
 app.include_router(vulns_router)
 # Day 8：HITL 审批与查询
 app.include_router(hitl_router)
+# Day 12：按租户/密级入库合规文档（internal_0day 仅 sec_auditor 可上传）
+app.include_router(compliance_router)
 
 
 @app.get("/health")

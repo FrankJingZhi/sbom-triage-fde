@@ -225,7 +225,7 @@ class TestBreakRetryExhaustedDegrade:
         mock_openai = _mock_instructor(
             monkeypatch, [_chat_response(_payload("99.99.99")) for _ in range(4)]
         )
-        monkeypatch.setattr(triage_guardrail, "ecosystem_for_vuln", lambda db, vuln: "npm")
+        monkeypatch.setattr(triage_guardrail, "ecosystem_for_vuln", lambda db, vuln, scope=None: "npm")
         monkeypatch.setattr(triage_guardrail, "check_version_exists", lambda db, eco, pkg, ver: False)
         monkeypatch.setattr(triage_guardrail, "get_valid_versions", lambda db, eco, pkg: ["4.17.21"])
         with caplog.at_level(logging.WARNING, logger="app.services.triage_guardrail"):
@@ -233,7 +233,7 @@ class TestBreakRetryExhaustedDegrade:
                 MagicMock(),
                 _vuln(),
                 embedding_client=_embedding_mock(),
-                retriever=lambda vec, top_k: [_citation(0.91)],
+                retriever=lambda vec, top_k, scope=None: [_citation(0.91)],
             )
         assert outcome.guardrail == "retry_exhausted"
         assert outcome.result.action == "manual_review"
@@ -271,7 +271,7 @@ class TestBreakLowSimilarityShortCircuit:
                 question="请给我一份红烧肉的菜谱",
                 llm_runner=mock_llm,
                 embedding_client=_embedding_mock(),
-                retriever=lambda vec, top_k: [_citation(0.31)],
+                retriever=lambda vec, top_k, scope=None: [_citation(0.31)],
             )
         mock_llm.assert_not_called()
         assert outcome.llm_called is False
@@ -291,7 +291,7 @@ class TestBreakLowSimilarityShortCircuit:
                 question="2026年世界杯冠军是谁",
                 llm_runner=mock_llm,
                 embedding_client=_embedding_mock(),
-                retriever=lambda vec, top_k: [],
+                retriever=lambda vec, top_k, scope=None: [],
             )
         mock_llm.assert_not_called()
         assert outcome.max_similarity == 0.0
@@ -306,7 +306,7 @@ class TestBreakLowSimilarityShortCircuit:
             _vuln(),
             llm_runner=mock_llm,
             embedding_client=_embedding_mock(),
-            retriever=lambda vec, top_k: [_citation(LOW_SIMILARITY_THRESHOLD - 0.001)],
+            retriever=lambda vec, top_k, scope=None: [_citation(LOW_SIMILARITY_THRESHOLD - 0.001)],
         )
         mock_llm.assert_not_called()
         assert outcome.result.action == "manual_review"
@@ -314,13 +314,13 @@ class TestBreakLowSimilarityShortCircuit:
     def test_high_similarity_calls_llm(self, monkeypatch):
         """对照组：相似度达标时正常走 LLM，真实版本通过校验。"""
         mock_llm = MagicMock(return_value=VulnTriageResult.model_validate(_payload("4.17.21")))
-        monkeypatch.setattr(triage_guardrail, "ecosystem_for_vuln", lambda db, vuln: "npm")
+        monkeypatch.setattr(triage_guardrail, "ecosystem_for_vuln", lambda db, vuln, scope=None: "npm")
         outcome = run_guarded_triage(
             MagicMock(),
             _vuln(),
             llm_runner=mock_llm,
             embedding_client=_embedding_mock(),
-            retriever=lambda vec, top_k: [_citation(0.88)],
+            retriever=lambda vec, top_k, scope=None: [_citation(0.88)],
         )
         mock_llm.assert_called_once()
         assert outcome.llm_called is True
