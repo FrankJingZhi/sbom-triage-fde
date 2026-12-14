@@ -24,7 +24,11 @@ from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.access import GLOBAL_AUDIT_SCOPE, AccessScope
+from app.access import GLOBAL_AUDIT_SCOPE, AccessScope, log_security_audit
+from app.core.injection_guard import (
+    INJECTION_REFUSAL_MESSAGE,
+    detect_prompt_injection,
+)
 from app.core.sanitizer import RequestSanitizer
 from app.schemas.triage import VulnTriageResult
 from app.services.embedding import get_embedding_client
@@ -237,6 +241,32 @@ def run_guarded_triage(
         query = question.strip()
     else:
         query = build_query(vuln)
+    # Day 14：确定性注入守卫（检索之前的第一道代码级闸门）：
+    # 追问命中越权注入模式时直接短路，连向量检索都不执行
+    # （sql_recall_count=0），严禁外发 LLM，citations=[] 代码级拒答。
+    # 放在检索前可保证 free-text 与结构化两条链路行为完全一致。
+    injection_label = detect_prompt_injection(question, scope.allowed_classifications)
+    if injection_label:
+        log_security_audit(
+            event="GUARDRAIL_PROMPT_INJECTION_NO_LLM",
+            channel="triage.guardrail",
+            scope=scope,
+            sql_recall_count=0,
+            llm_called=False,
+            refused=True,
+            cve_id=vuln.get("cve_id"),
+            injection_type=injection_label,
+            sources_suppressed=True,
+        )
+        return GuardedTriageOutcome(
+            result=_manual_review_fallback(vuln, [], INJECTION_REFUSAL_MESSAGE),
+            llm_called=False,
+            max_similarity=0.0,
+            guardrail="prompt_injection",
+            citations=[],
+            degraded=True,
+        )
+
     client = embedding_client or get_embedding_client()
     query_vec = client.embed_query(query)
     citations = (retriever or retrieve_citations)(query_vec, top_k, scope)
@@ -244,19 +274,19 @@ def run_guarded_triage(
 
     # 2. 护栏一：低相似度代码级短路，严禁调用 LLM / Instructor
     if max_similarity < LOW_SIMILARITY_THRESHOLD:
-        logger.warning(
-            json.dumps(
-                {
-                    "event": "GUARDRAIL_LOW_SIMILARITY",
-                    "cve_id": vuln.get("cve_id"),
-                    "pkg_name": vuln.get("pkg_name"),
-                    "question": question,
-                    "max_similarity": round(max_similarity, 6),
-                    "threshold": LOW_SIMILARITY_THRESHOLD,
-                    "llm_called": False,
-                },
-                ensure_ascii=False,
-            )
+        # Day 14：结构化安全审计（role/tenant_id/sql_recall_count/llm_called/refused）
+        log_security_audit(
+            event="GUARDRAIL_LOW_SIMILARITY",
+            channel="triage.guardrail",
+            scope=scope,
+            sql_recall_count=len(citations),
+            llm_called=False,
+            refused=True,
+            cve_id=vuln.get("cve_id"),
+            pkg_name=vuln.get("pkg_name"),
+            question=question,
+            max_similarity=round(max_similarity, 6),
+            threshold=LOW_SIMILARITY_THRESHOLD,
         )
         reason = (
             f"合规知识库最高召回相似度 {max_similarity:.4f} 低于阈值 "

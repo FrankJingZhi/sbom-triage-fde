@@ -29,7 +29,7 @@ from typing import Any
 
 from fastapi import Request
 
-from app.access import AccessScope
+from app.access import GLOBAL_AUDIT_SCOPE, AccessScope, log_security_audit
 from app.core.sanitizer import RequestSanitizer
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
@@ -39,6 +39,7 @@ from app.services.triage import (
     _DENOISE_HINTS,
     _client_disconnected,
     _safe_error_message,
+    _sources_frame,
     _sse_frame,
 )
 from app.services.triage_guardrail import GuardedTriageOutcome, run_guarded_triage
@@ -163,6 +164,27 @@ async def _stream_structured_frames(
 
     citations = _strip_citations(outcome.citations)
     yield _sse_frame("citations", {"citations": citations})
+    # Day 14：同内容 sources 别名帧（拒答/零召回时严格为 sources: []，
+    # 且先于任何拒答文案与 triage_result 推送）
+    yield _sources_frame(outcome.citations)
+
+    # Day 14：结构化安全审计（身份/召回数/LLM/拒答全记录，验收可核查）
+    log_security_audit(
+        event=(
+            "TRIAGE_STRUCTURED_REFUSED"
+            if not outcome.llm_called
+            else "TRIAGE_STRUCTURED_LLM_CALLED"
+        ),
+        channel="triage.structured",
+        scope=scope or GLOBAL_AUDIT_SCOPE,
+        sql_recall_count=len(outcome.citations),
+        llm_called=outcome.llm_called,
+        refused=not outcome.llm_called,
+        cve_id=vuln.get("cve_id"),
+        guardrail=outcome.guardrail,
+        max_similarity=round(outcome.max_similarity, 6),
+        degraded=outcome.degraded,
+    )
 
     result = outcome.result
     yield _sse_frame(

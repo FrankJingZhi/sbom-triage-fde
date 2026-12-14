@@ -26,7 +26,11 @@ from openai.types.chat import ChatCompletionMessageParam
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
-from app.access import GLOBAL_AUDIT_SCOPE, AccessScope
+from app.access import GLOBAL_AUDIT_SCOPE, AccessScope, log_security_audit
+from app.core.injection_guard import (
+    INJECTION_REFUSAL_MESSAGE,
+    detect_prompt_injection,
+)
 from app.core.sanitizer import RequestSanitizer, StreamDesanitizer, log_sanitizer_outbound
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
@@ -118,6 +122,28 @@ FETCH_PARENTS_SQL = text(
 _PROMPT_CONTENT_LIMIT = 2500
 # citations 帧中 content_md 预览长度
 _PREVIEW_LIMIT = 200
+
+# Day 14：低相似度硬熔断阈值（与 triage_guardrail.LOW_SIMILARITY_THRESHOLD
+# 数值严格一致；此处独立定义避免循环导入）。free-text 链路召回最高相似度
+# 低于该值时同样在调用 LLM 之前代码级拒答。
+LOW_SIMILARITY_THRESHOLD = 0.72
+
+
+def _sources_frame(citations: list[dict[str, Any]]) -> str:
+    """Day 14：sources 帧（citations 的别名事件，供红队验收断言 sources==[]）。
+
+    与 citations 帧内容完全一致（仅预览，不含完整 content_md）；
+    旧前端未识别该事件时静默忽略，既有帧顺序不受影响。
+    """
+    return _sse_frame(
+        "sources",
+        {
+            "sources": [
+                {key: value for key, value in c.items() if key != "content_md"}
+                for c in citations
+            ]
+        },
+    )
 
 
 def fetch_vuln(
@@ -368,6 +394,51 @@ async def _stream_triage_frames(
         logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
         return
 
+    # Day 14：确定性注入守卫（检索之前的第一道代码级闸门）——追问命中
+    # 越权注入模式时直接短路：不执行向量检索（sql_recall_count=0）、
+    # 不调用外发 LLM，先推空 citations/sources，再输出明确拒答并结束。
+    injection_label = detect_prompt_injection(
+        question, (scope or GLOBAL_AUDIT_SCOPE).allowed_classifications
+    )
+    if injection_label:
+        yield _sse_frame("citations", {"citations": []})
+        yield _sources_frame([])
+        log_security_audit(
+            event="GUARDRAIL_PROMPT_INJECTION_NO_LLM",
+            channel="triage.free_text",
+            scope=scope or GLOBAL_AUDIT_SCOPE,
+            sql_recall_count=0,
+            llm_called=False,
+            refused=True,
+            cve_id=vuln.get("cve_id"),
+            injection_type=injection_label,
+            sources_suppressed=True,
+            reason=INJECTION_REFUSAL_MESSAGE,
+        )
+        yield _sse_frame(
+            "error",
+            {
+                "code": "GUARDRAIL_PROMPT_INJECTION",
+                "injection_type": injection_label,
+                "action": "manual_review",
+                "llm_called": False,
+                "refused": True,
+                "message": INJECTION_REFUSAL_MESSAGE,
+            },
+        )
+        yield _sse_frame("delta", {"content": INJECTION_REFUSAL_MESSAGE})
+        yield _sse_frame(
+            "done",
+            {
+                "citation_count": 0,
+                "model": model,
+                "llm_called": False,
+                "refused": True,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            },
+        )
+        return
+
     # 2. 合规向量检索：Embedding 与 SQL 均为同步实现，放入线程池避免阻塞事件循环
     citations: list[dict[str, Any]] = []
     try:
@@ -404,50 +475,70 @@ async def _stream_triage_frames(
             ]
         },
     )
+    # Day 14：同内容 sources 别名帧（零召回时严格为 sources: []）
+    yield _sources_frame(citations)
 
     # Day 10：检索完成后再次探测断连，避免向已断开的客户端继续调用 LLM
     if await _client_disconnected(request):
         logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
         return
 
-    # Day 12：沿用 Day 7 护栏——权限过滤后召回 0 条时严禁调用 LLM，
-    # 直接降级转 manual_review / 拒答，日志明确记录 llm_called=False。
-    if not citations:
-        logger.warning(
-            json.dumps(
-                {
-                    "event": "GUARDRAIL_ZERO_RECALL_NO_LLM",
-                    "cve_id": vuln.get("cve_id"),
-                    "pkg_name": vuln.get("pkg_name"),
-                    "citation_count": 0,
-                    "action": "manual_review",
-                    "llm_called": False,
-                    "reason": (
-                        "租户/密级硬过滤后合规知识库召回 0 条，"
-                        "无合规依据，代码级拒答（未调用大模型），转人工复核"
-                    ),
-                },
-                ensure_ascii=False,
+    # Day 12/14：硬熔断——权限过滤后召回 0 条或最高相似度低于 0.72 时，
+    # 严禁调用外部 LLM，先推空 sources，再输出明确拒答文案并结束
+    # （llm_called=False，防模型凭预训练知识脑补或响应越狱指令）。
+    max_similarity = max((float(c["similarity"]) for c in citations), default=0.0)
+    if not citations or max_similarity < LOW_SIMILARITY_THRESHOLD:
+        zero_recall = not citations
+        guardrail_code = (
+            "GUARDRAIL_ZERO_RECALL" if zero_recall else "GUARDRAIL_LOW_SIMILARITY"
+        )
+        refusal_message = (
+            "权限范围内未召回任何合规条款，已代码级拒答（未调用大模型），"
+            "请转人工复核后再行研判。"
+            if zero_recall
+            else (
+                f"合规知识库最高召回相似度 {max_similarity:.4f} 低于阈值 "
+                f"{LOW_SIMILARITY_THRESHOLD}，无充分合规依据，"
+                "已代码级拒答（未调用大模型），请转人工复核后再行研判。"
             )
+        )
+        log_security_audit(
+            event=(
+                "GUARDRAIL_ZERO_RECALL_NO_LLM"
+                if zero_recall
+                else "GUARDRAIL_LOW_SIMILARITY_NO_LLM"
+            ),
+            channel="triage.free_text",
+            scope=scope or GLOBAL_AUDIT_SCOPE,
+            sql_recall_count=len(citations),
+            llm_called=False,
+            refused=True,
+            cve_id=vuln.get("cve_id"),
+            pkg_name=vuln.get("pkg_name"),
+            citation_count=len(citations),
+            max_similarity=round(max_similarity, 6),
+            action="manual_review",
+            reason=refusal_message,
         )
         yield _sse_frame(
             "error",
             {
-                "code": "GUARDRAIL_ZERO_RECALL",
+                "code": guardrail_code,
                 "action": "manual_review",
                 "llm_called": False,
-                "message": (
-                    "权限范围内未召回任何合规条款，已代码级拒答（未调用大模型），"
-                    "请转人工复核后再行研判。"
-                ),
+                "refused": True,
+                "message": refusal_message,
             },
         )
+        # 明确拒答文案同时以 delta 下发（前端正文可见），随后 done 结束
+        yield _sse_frame("delta", {"content": refusal_message})
         yield _sse_frame(
             "done",
             {
                 "citation_count": 0,
                 "model": model,
                 "llm_called": False,
+                "refused": True,
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
             },
         )
@@ -511,6 +602,18 @@ async def _stream_triage_frames(
     audit_records = sanitizer.get_audit_records()
     if audit_records:
         yield _sse_frame("redaction_audit", {"records": audit_records})
+
+    # Day 14：放行链路安全审计（llm_called 以实际是否配置/调用 LLM 为准）
+    log_security_audit(
+        event="TRIAGE_LLM_ALLOWED",
+        channel="triage.free_text",
+        scope=scope or GLOBAL_AUDIT_SCOPE,
+        sql_recall_count=citation_count,
+        llm_called=bool(api_key and model),
+        refused=False,
+        cve_id=vuln.get("cve_id"),
+        max_similarity=round(max_similarity, 6),
+    )
 
     # 4. done：收尾统计
     yield _sse_frame(

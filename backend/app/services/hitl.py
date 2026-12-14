@@ -19,6 +19,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.access import GLOBAL_AUDIT_SCOPE, AccessScope
 from app.schemas.triage import VulnTriageResult
 
 # 高危严重等级（命中 upgrade 即需人工审批）
@@ -52,6 +53,77 @@ def should_require_hitl(
             # 高危兜底：severity 未知时保守要求人工审批（清晰注释，绝不放行）
             return REASON_HIGH_RISK_UPGRADE
     return None
+
+
+# --- Day 14：HITL 租户/密级硬过滤 ------------------------------------------
+# hitl_approvals / vuln_tickets 本身无 tenant_id / classification 列，
+# 通过 approval -> proposal_json.vuln_meta.scan_id -> sbom_vulns 关联
+# 租户/密级做 SQL 硬过滤（EXISTS 平铺谓词，参数全绑定）。
+# 无法关联到当前用户可见漏洞的审批单/工单（含缺失 scan_id 的历史数据）
+# 对非审计角色一律不可见（fail-closed）；sec_auditor 全局审计视角不过滤。
+# 可见性口径与漏洞列表一致（fail-closed）：同 scan 下当前用户可见的
+# 漏洞集合非空，且该 scan 下不存在任何越权漏洞（防止 shared/public 与
+# sec_audit/internal_0day 混批时经审批单侧漏越权提案内容）。
+_APPROVAL_SCOPE_EXISTS = """
+      AND EXISTS (
+          SELECT 1 FROM sbom_vulns v
+          WHERE v.scan_id = proposal_json -> 'vuln_meta' ->> 'scan_id'
+            AND v.classification = ANY(:allowed_classifications)
+            AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                 OR v.tenant_id = ANY(:allowed_tenants))
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM sbom_vulns v
+          WHERE v.scan_id = proposal_json -> 'vuln_meta' ->> 'scan_id'
+            AND NOT (
+                v.classification = ANY(:allowed_classifications)
+                AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                     OR v.tenant_id = ANY(:allowed_tenants))
+            )
+      )
+"""
+
+_TICKET_SCOPE_EXISTS = """
+      AND EXISTS (
+          SELECT 1 FROM hitl_approvals a
+          JOIN sbom_vulns v
+            ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
+          WHERE a.id = vuln_tickets.approval_id
+            AND v.classification = ANY(:allowed_classifications)
+            AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                 OR v.tenant_id = ANY(:allowed_tenants))
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM hitl_approvals a
+          JOIN sbom_vulns v
+            ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
+          WHERE a.id = vuln_tickets.approval_id
+            AND NOT (
+                v.classification = ANY(:allowed_classifications)
+                AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                     OR v.tenant_id = ANY(:allowed_tenants))
+            )
+      )
+"""
+
+
+def _insert_scope_filter(base: str, scope_filter: str, scope: AccessScope) -> str:
+    """把硬过滤谓词插入 WHERE 段末尾（ORDER BY 之前；全局审计保持原 SQL）。"""
+    if scope.is_global_auditor:
+        return base
+    if "ORDER BY" in base:
+        return base.replace("ORDER BY", scope_filter + "    ORDER BY", 1)
+    return base + scope_filter
+
+
+def _approval_scope_sql(base: str, scope: AccessScope) -> str:
+    """审批单 SQL 按权限范围追加硬过滤（全局审计视角保持原 SQL）。"""
+    return _insert_scope_filter(base, _APPROVAL_SCOPE_EXISTS, scope)
+
+
+def _ticket_scope_sql(base: str, scope: AccessScope) -> str:
+    """工单 SQL 按权限范围追加硬过滤（全局审计视角保持原 SQL）。"""
+    return _insert_scope_filter(base, _TICKET_SCOPE_EXISTS, scope)
 
 
 # --- SQL：与 backend/db/init.sql 列名严格一致，全部参数绑定 -----------------
@@ -161,7 +233,9 @@ class ApprovalError(Exception):
         self.detail = detail
 
 
-def approve(db: Session, req: Any) -> dict[str, Any]:
+def approve(
+    db: Session, req: Any, scope: AccessScope | None = None
+) -> dict[str, Any]:
     """单事务审批：更新 hitl_approvals + （通过时）写入 vuln_tickets。
 
     幂等硬约束：
@@ -169,9 +243,22 @@ def approve(db: Session, req: Any) -> dict[str, Any]:
       - status != 'pending' -> 409（防重复审批重复建单）；
       - approval_id UNIQUE 冲突 -> 409（数据库层兜底）。
     驳回仅置 rejected，绝不写 vuln_tickets。
+
+    Day 14：scope 为服务端 JWT 推导的权限范围（HTTP 链路必传）；
+    非审计角色只能审批本可见范围的挂起单，越权 IDOR 一律 404
+    （不泄露记录存在性）。reviewer 由路由层强制覆写为 JWT 用户名。
+    scope=None 仅供离线脚本走全局审计视角。
     """
+    scope = scope or GLOBAL_AUDIT_SCOPE
+    select_sql = str(SELECT_APPROVAL_FOR_UPDATE_SQL.text)
+    if not scope.is_global_auditor:
+        # 硬过滤谓词必须插在 FOR UPDATE 之前（SQL 语法约束）
+        select_sql = select_sql.replace(
+            "FOR UPDATE", _APPROVAL_SCOPE_EXISTS + "    FOR UPDATE"
+        )
     row = db.execute(
-        SELECT_APPROVAL_FOR_UPDATE_SQL, {"id": req.approval_id}
+        text(select_sql),
+        {"id": req.approval_id, **scope.sql_params()},
     ).mappings().first()
     if row is None:
         raise ApprovalError(404, f"hitl_approvals 中不存在 approval_id={req.approval_id}")
@@ -242,13 +329,29 @@ def approve(db: Session, req: Any) -> dict[str, Any]:
     }
 
 
-def list_approvals(db: Session, status: str | None) -> list[dict[str, Any]]:
-    """列出 hitl_approvals（status=None 时返回全部）。"""
-    rows = db.execute(LIST_APPROVALS_SQL, {"status": status}).mappings().all()
+def list_approvals(
+    db: Session, status: str | None, scope: AccessScope | None = None
+) -> list[dict[str, Any]]:
+    """列出 hitl_approvals（status=None 时返回全部）。
+
+    Day 14：非审计角色按租户/密级硬过滤（经 scan_id 关联 sbom_vulns），
+    绝不暴露越权审批单（含 proposal_json 中的 internal_0day 引用）。
+    """
+    scope = scope or GLOBAL_AUDIT_SCOPE
+    rows = db.execute(
+        text(_approval_scope_sql(str(LIST_APPROVALS_SQL.text), scope)),
+        {"status": status, **scope.sql_params()},
+    ).mappings().all()
     return [dict(row) for row in rows]
 
 
-def list_tickets(db: Session) -> list[dict[str, Any]]:
-    """列出 vuln_tickets 已入库工单。"""
-    rows = db.execute(LIST_TICKETS_SQL).mappings().all()
+def list_tickets(
+    db: Session, scope: AccessScope | None = None
+) -> list[dict[str, Any]]:
+    """列出 vuln_tickets 已入库工单（Day 14：同样按可见范围硬过滤）。"""
+    scope = scope or GLOBAL_AUDIT_SCOPE
+    rows = db.execute(
+        text(_ticket_scope_sql(str(LIST_TICKETS_SQL.text), scope)),
+        scope.sql_params(),
+    ).mappings().all()
     return [dict(row) for row in rows]

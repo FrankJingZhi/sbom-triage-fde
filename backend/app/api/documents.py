@@ -14,8 +14,12 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
+from app.access import resolve_access_scope
 from app.auth import CurrentUser, get_current_user, log_auth_context
+from app.db.session import get_db
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
@@ -48,14 +52,43 @@ def _resolve_document(doc_name: str) -> Path:
     raise HTTPException(status_code=404, detail=f"文档不存在：{doc_name}")
 
 
+# Day 14：文档密级可见性核查——同名文档在 compliance_parents 中登记的
+# 全部 (tenant_id, classification) 均超出当前用户可见范围时一律 404
+# （不泄露 internal_0day 文档存在性）；未入库的公共演示 PDF 保持 Day 5 行为。
+_DOC_SCOPE_SQL = text(
+    """
+    SELECT 1
+    FROM compliance_parents
+    WHERE doc_name = :doc_name
+      AND classification = ANY(:allowed_classifications)
+      AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+           OR tenant_id = ANY(:allowed_tenants))
+    LIMIT 1
+    """
+)
+
+_DOC_REGISTERED_SQL = text(
+    "SELECT 1 FROM compliance_parents WHERE doc_name = :doc_name LIMIT 1"
+)
+
+
 @router.get("/{doc_name}")
 @router.head("/{doc_name}")
 def get_document(
     doc_name: str,
     request: Request,
+    db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ) -> FileResponse:
-    """按文件名返回合规 PDF（只读）。"""
+    """按文件名返回合规 PDF（只读；Day 14：按 JWT 范围核查文档密级）。"""
     log_auth_context(current_user, path=request.url.path)
     path = _resolve_document(doc_name)
+    scope = resolve_access_scope(current_user)
+    registered = db.execute(_DOC_REGISTERED_SQL, {"doc_name": doc_name}).first()
+    if registered is not None:
+        visible = db.execute(
+            _DOC_SCOPE_SQL, {"doc_name": doc_name, **scope.sql_params()}
+        ).first()
+        if visible is None:
+            raise HTTPException(status_code=404, detail=f"文档不存在：{doc_name}")
     return FileResponse(path, media_type="application/pdf", filename=path.name)

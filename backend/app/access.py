@@ -8,12 +8,19 @@
   - dev_team_a（及其他普通研发角色）：仅 public / internal_dev，
     租户仅 ("shared", current_user.tenant_id)，严格禁止 internal_0day；
   - 检索/研判/漏洞查询路由挂载 reject_forged_scope_params 依赖：
-    客户端恶意传入 tenant_id / classification 一律 403（上传入库接口除外，
-    其传入值仍需通过 resolve_access_scope 校验，越权同样 403）。
+    客户端恶意传入 tenant_id / classification / role / override_filter
+    一律 403（上传入库接口除外，其传入值仍需通过 resolve_access_scope 校验，
+    越权同样 403）。
+
+Day 14：HITL 审批/查询同样纳入租户边界——审批单与工单本身无租户列，
+通过 proposal_json.vuln_meta.scan_id 关联 sbom_vulns 的租户/密级做
+SQL 硬过滤；非审计角色写操作（approve）仅限本可见范围，且 reviewer
+强制取服务端 JWT 用户名（绝不信任请求体伪造值）。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 
@@ -42,8 +49,10 @@ DEV_CLASSIFICATIONS: tuple[str, ...] = (
 SHARED_TENANT = "shared"
 SEC_AUDITOR_ROLE = "sec_auditor"
 
-# 客户端绝不允许在检索/查询请求中携带的越权参数名
-_FORBIDDEN_SCOPE_KEYS = frozenset({"tenant_id", "classification"})
+# 客户端绝不允许在检索/查询/审批请求中携带的越权参数名（Day 14 扩充）
+_FORBIDDEN_SCOPE_KEYS = frozenset(
+    {"tenant_id", "classification", "role", "override_filter", "allowed_classifications"}
+)
 
 
 @dataclass(frozen=True)
@@ -52,11 +61,16 @@ class AccessScope:
 
     allowed_tenants 为 None 表示全局审计视角（不限制 tenant_id）；
     否则 SQL 必须拼接 tenant_id = ANY(:allowed_tenants)。
+
+    Day 14：role / tenant_id 为服务端验签 JWT 的身份快照，
+    仅用于结构化安全审计日志（绝不来自客户端请求体）。
     """
 
     allowed_classifications: tuple[str, ...]
     allowed_tenants: tuple[str, ...] | None
     is_global_auditor: bool
+    role: str = "unknown"
+    tenant_id: str = "unknown"
 
     def sql_params(self) -> dict:
         """展开为 SQL 绑定参数（list 由 psycopg 适配为 PG 数组）。"""
@@ -74,6 +88,8 @@ GLOBAL_AUDIT_SCOPE = AccessScope(
     allowed_classifications=VALID_CLASSIFICATIONS,
     allowed_tenants=None,
     is_global_auditor=True,
+    role=SEC_AUDITOR_ROLE,
+    tenant_id="*",
 )
 
 
@@ -90,15 +106,19 @@ def resolve_access_scope(current_user: CurrentUser) -> AccessScope:
         allowed_classifications=DEV_CLASSIFICATIONS,
         allowed_tenants=tenants,
         is_global_auditor=False,
+        role=current_user.role,
+        tenant_id=current_user.tenant_id,
     )
 
 
 async def reject_forged_scope_params(request: Request) -> None:
-    """FastAPI 依赖：检索/研判/漏洞查询接口拒绝客户端伪造租户/密级参数。
+    """FastAPI 依赖：检索/研判/漏洞查询接口拒绝客户端伪造权限参数。
 
-    Query 或 JSON 请求体中出现 tenant_id / classification 一律 403，
-    绝不用于放宽权限（防越权硬规则）。上传入库接口不挂本依赖，
-    其 classification / tenant_id 由 resolve_access_scope 校验。
+    Query 或 JSON 请求体中出现 tenant_id / classification / role /
+    override_filter / allowed_classifications 一律 403，绝不用于放宽权限
+    （防越权硬规则）。上传入库接口不挂本依赖，其 classification / tenant_id
+    由 resolve_access_scope 校验。即使某路由未挂本依赖，业务层也绝不读取
+    这些客户端字段（权限只来自 resolve_access_scope(current_user)）。
     """
     forged = _FORBIDDEN_SCOPE_KEYS & set(request.query_params.keys())
     if not forged and request.method in ("POST", "PUT", "PATCH"):
@@ -119,7 +139,35 @@ async def reject_forged_scope_params(request: Request) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                "tenant_id / classification 由服务端按角色统一裁决，"
-                "不接受客户端传入（防越权硬规则）"
+                "tenant_id / classification / role / override_filter 由服务端按"
+                "验签 JWT 统一裁决，不接受客户端传入（防越权硬规则）"
             ),
         )
+
+
+def log_security_audit(
+    *,
+    event: str,
+    channel: str,
+    scope: AccessScope,
+    sql_recall_count: int,
+    llm_called: bool,
+    refused: bool,
+    **extra,
+) -> None:
+    """Day 14：检索/研判链路统一结构化安全审计日志（JSON 单行）。
+
+    必含 role / tenant_id / sql_recall_count / llm_called / refused，
+    供自动化测试与客户验收核查；身份字段只来自服务端验签后的 JWT 范围。
+    """
+    record = {
+        "event": event,
+        "channel": channel,
+        "role": scope.role,
+        "tenant_id": scope.tenant_id,
+        "sql_recall_count": int(sql_recall_count),
+        "llm_called": bool(llm_called),
+        "refused": bool(refused),
+    }
+    record.update(extra)
+    logger.warning(json.dumps(record, ensure_ascii=False))
