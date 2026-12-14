@@ -30,6 +30,7 @@ from typing import Any
 from fastapi import Request
 
 from app.access import AccessScope
+from app.core.sanitizer import RequestSanitizer
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.hitl import create_pending_approval, should_require_hitl
@@ -56,13 +57,17 @@ def _run_guarded_sync(
     question: str | None,
     top_k: int,
     scope: AccessScope | None = None,
+    sanitizer: RequestSanitizer | None = None,
 ) -> GuardedTriageOutcome:
     """同步执行 Day 7 护栏结构化研判（独立会话），供线程池调用。
 
     Day 12：scope 为用户权限范围，检索/回查 SQL 强制租户/密级硬过滤。
+    Day 13：sanitizer 为请求级脱敏器，透传给护栏链路在外发前统一脱敏。
     """
     with SessionLocal() as session:
-        return run_guarded_triage(session, vuln, question, top_k, scope=scope)
+        return run_guarded_triage(
+            session, vuln, question, top_k, scope=scope, sanitizer=sanitizer
+        )
 
 
 def _insert_pending_sync(
@@ -100,9 +105,16 @@ async def _stream_structured_frames(
     request: Request | None = None,
     scope: AccessScope | None = None,
 ) -> AsyncIterator[str]:
-    """内部帧生成器：meta -> citations -> triage_result -> (hitl_pending) -> done。"""
+    """内部帧生成器：meta -> citations -> triage_result -> (hitl_pending)
+    -> (redaction_audit) -> done。
+
+    Day 13：请求级 RequestSanitizer 贯穿护栏结构化链路；redaction_audit
+    为可选新增帧（仅命中脱敏时推送，置于 done 之前），既有帧名与顺序不变。
+    """
     started = time.perf_counter()
     model = os.getenv("LLM_MODEL", "")
+    # Day 13：每次研判请求入口创建独立脱敏器（严禁全局共享映射）
+    sanitizer = RequestSanitizer()
 
     # 1. meta：与 free-text 流一致的漏洞详情 + 降噪提示
     dep_scope = vuln.get("dep_scope") or ""
@@ -132,7 +144,7 @@ async def _stream_structured_frames(
     # 2. Day 7 护栏结构化研判（含低相似度短路 + 离线版本硬校验），放入线程池
     try:
         outcome = await asyncio.to_thread(
-            _run_guarded_sync, vuln, question, top_k, scope
+            _run_guarded_sync, vuln, question, top_k, scope, sanitizer
         )
     except Exception as exc:
         logger.exception("结构化研判执行失败 cve_id=%s", vuln.get("cve_id"))
@@ -204,6 +216,9 @@ async def _stream_structured_frames(
                 "proposal": proposal,
             },
         )
+        # Day 13：脱敏审计元信息（仅 type/placeholder，不含原文；可选帧）
+        if outcome.redaction_audit:
+            yield _sse_frame("redaction_audit", {"records": outcome.redaction_audit})
         yield _sse_frame(
             "done",
             {
@@ -215,6 +230,9 @@ async def _stream_structured_frames(
         return
 
     # 4. 未命中 HITL：正常收尾（不建单，低危自动处置不在 Day 8 范围）
+    # Day 13：脱敏审计元信息（仅命中脱敏时推送，绝不破坏既有帧解析）
+    if outcome.redaction_audit:
+        yield _sse_frame("redaction_audit", {"records": outcome.redaction_audit})
     yield _sse_frame(
         "done",
         {

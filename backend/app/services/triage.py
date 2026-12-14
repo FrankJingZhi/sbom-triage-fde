@@ -27,6 +27,7 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.access import GLOBAL_AUDIT_SCOPE, AccessScope
+from app.core.sanitizer import RequestSanitizer, StreamDesanitizer, log_sanitizer_outbound
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.embedding import EMBEDDING_DIMENSIONS, get_embedding_client
@@ -327,14 +328,20 @@ async def _stream_triage_frames(
     chaos_mode: str | None,
     request: Request | None = None,
     scope: AccessScope | None = None,
+    sanitizer: RequestSanitizer | None = None,
 ) -> AsyncIterator[str]:
-    """内部帧生成器：meta -> citations -> delta* -> (error) -> done。
+    """内部帧生成器：meta -> citations -> delta* -> (redaction_audit) -> (error) -> done。
 
     任何中途异常都转为 error 帧后优雅结束，不泄露密钥或裸栈。
+    Day 13：LLM 外发前统一脱敏（用户问题 + RAG 上下文 + 漏洞上下文），
+    delta 经 StreamDesanitizer 本地还原后再推送；既有帧名与顺序不变，
+    redaction_audit 为可选新增帧（仅在命中脱敏时推送，旧端默认忽略）。
     """
     started = time.perf_counter()
     model = os.getenv("LLM_MODEL", "")
     citation_count = 0
+    # Day 13：请求级独立脱敏器（严禁全局共享映射，多租户绝不串台）
+    sanitizer = sanitizer if sanitizer is not None else RequestSanitizer()
 
     # 1. meta：漏洞详情 + 降噪提示
     dep_scope = vuln.get("dep_scope") or ""
@@ -459,12 +466,23 @@ async def _stream_triage_frames(
                 timeout=120.0,
                 max_retries=0,
             ) as llm:
+                # Day 13：外发前统一脱敏——messages 覆盖用户问题 +
+                # 检索召回的 RAG 上下文 + 漏洞上下文，逐条 sanitize()。
+                messages = [
+                    {**msg, "content": sanitizer.sanitize(str(msg["content"]))}
+                    for msg in _build_messages(vuln, citations, question)
+                ]
+                log_sanitizer_outbound(
+                    messages, sanitizer, channel="triage.stream", model=model
+                )
                 stream = await llm.chat.completions.create(
                     model=model,
-                        messages=_build_messages(vuln, citations, question),
+                    messages=messages,
                     stream=True,
                     temperature=0.2,
                 )
+                # Day 13：滑动窗口流式本地还原（LLM 回显占位符 -> 原文）
+                desanitizer = StreamDesanitizer(sanitizer.get_mapping())
                 async for chunk in stream:
                     # Day 10：逐 chunk 探测断连，客户端停止后立即终止生成循环
                     if await _client_disconnected(request):
@@ -478,9 +496,21 @@ async def _stream_triage_frames(
                     delta = chunk.choices[0].delta
                     content = getattr(delta, "content", None) if delta else None
                     if content:
-                        yield _sse_frame("delta", {"content": content})
+                        safe_text = desanitizer.feed(content)
+                        if safe_text:
+                            yield _sse_frame("delta", {"content": safe_text})
+                # Day 13：流结束前 flush 剩余尾巴，确保不丢尾字
+                tail = desanitizer.flush()
+                if tail:
+                    yield _sse_frame("delta", {"content": tail})
         except Exception as exc:
             yield _sse_frame("error", {"message": f"LLM 流式生成失败：{_safe_error_message(exc)}"})
+
+    # Day 13：脱敏审计元信息（可选新增帧，置于 done 之前；仅命中脱敏时推送，
+    # 绝不改变 meta/citations/delta/hitl_pending/done 的既有解析）
+    audit_records = sanitizer.get_audit_records()
+    if audit_records:
+        yield _sse_frame("redaction_audit", {"records": audit_records})
 
     # 4. done：收尾统计
     yield _sse_frame(
@@ -508,11 +538,14 @@ async def stream_triage(
       2. 推送标准 error 帧（code / message / retryable=true，不含裸栈）；
       3. 推送 done 帧后正常结束生成器，释放连接，绝不卡死。
     无故障时行为与 Day 3-8 完全一致（包装层透明转发所有帧）。
+    Day 13：每次研判请求入口创建独立 RequestSanitizer（请求级隔离）。
     """
     started = time.perf_counter()
+    sanitizer = RequestSanitizer()
     try:
         async for frame in _stream_triage_frames(
-            vuln, top_k, question, chaos_mode, request=request, scope=scope
+            vuln, top_k, question, chaos_mode, request=request, scope=scope,
+            sanitizer=sanitizer,
         ):
             yield frame
     except asyncio.CancelledError:

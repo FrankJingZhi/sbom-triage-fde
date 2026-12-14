@@ -25,12 +25,17 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.access import GLOBAL_AUDIT_SCOPE, AccessScope
+from app.core.sanitizer import RequestSanitizer
 from app.schemas.triage import VulnTriageResult
 from app.services.embedding import get_embedding_client
 from app.services.structured_triage import run_structured_triage
 from app.services.triage import build_query, retrieve_citations
 
 logger = logging.getLogger(__name__)
+
+# Day 13：默认结构化 runner 的原始引用（不受测试 monkeypatch 模块属性影响），
+# 仅当调用方使用默认实现时才透传 sanitizer kwarg，Day 7/8/12 替身契约不变。
+_DEFAULT_STRUCTURED_RUNNER = run_structured_triage
 
 # 低相似度硬拦截阈值：低于该值视为“库外问题 / 无合规依据”，禁止调用 LLM
 LOW_SIMILARITY_THRESHOLD = 0.72
@@ -145,6 +150,8 @@ class GuardedTriageOutcome:
     degraded: bool = False
     citations: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    # Day 13：请求级脱敏审计记录（placeholder/type，不含原文；供 SSE 审计帧）
+    redaction_audit: list[dict[str, str]] = field(default_factory=list)
 
 
 def _manual_review_fallback(
@@ -206,6 +213,7 @@ def run_guarded_triage(
     embedding_client: Any | None = None,
     retriever: Callable[..., list[dict[str, Any]]] | None = None,
     scope: AccessScope | None = None,
+    sanitizer: RequestSanitizer | None = None,
 ) -> GuardedTriageOutcome:
     """带两道确定性护栏的结构化研判入口。
 
@@ -217,8 +225,13 @@ def run_guarded_triage(
     Day 12：scope 为用户权限范围（HTTP 链路必传）；检索/回查 SQL 全部
     带租户/密级硬过滤，过滤后零召回同样触发低相似度短路（llm_called=False）。
     scope=None 仅供离线脚本走全局审计视角。
+
+    Day 13：sanitizer 为请求级脱敏器（HTTP 链路必传，未传时创建独立实例）；
+    调用 LLM 前对漏洞上下文 + 合规上下文（含人工追问）统一 sanitize()，
+    审计记录随 outcome.redaction_audit 带出（仅 type/placeholder，无原文）。
     """
     scope = scope or GLOBAL_AUDIT_SCOPE
+    sanitizer = sanitizer if sanitizer is not None else RequestSanitizer()
     # 1. 检索 Query：有追问时围绕追问检索（库外无关问题在此暴露低相似度）
     if question and question.strip():
         query = question.strip()
@@ -272,14 +285,29 @@ def run_guarded_triage(
         retry_counter["count"] += 1
 
     runner = llm_runner or run_structured_triage
+    # Day 13：LLM 外发前统一脱敏——漏洞上下文 + RAG 上下文 + 用户追问
+    # （护栏链路追问仅进检索 Query 不进 Prompt，此处仍先 sanitize 一遍，
+    # 保证追问中的敏感值也进入本请求映射，LLM 回显时可被本地还原）。
+    if question and question.strip():
+        sanitizer.sanitize(question.strip())
+    vuln_context = sanitizer.sanitize(_build_vuln_context(vuln, ecosystem))
+    compliance_context = sanitizer.sanitize(_build_compliance_context(citations))
+    # 仅带 type/placeholder 的审计元信息（原文绝不下发前端）
+    audit_meta = [
+        {"type": r["type"], "placeholder": r["placeholder"]}
+        for r in sanitizer.get_audit_records()
+    ]
+    runner_kwargs: dict[str, Any] = {
+        "max_retries": 3,
+        "validation_context": validation_context,
+        "retry_hook": _on_retry,
+    }
+    # 默认 runner 支持请求级 sanitizer 透传；测试替身/自定义 runner
+    # 保持 Day 7 契约（仅 5 个参数），不强行注入新 kwarg。
+    if runner is _DEFAULT_STRUCTURED_RUNNER:
+        runner_kwargs["sanitizer"] = sanitizer
     try:
-        result = runner(
-            _build_vuln_context(vuln, ecosystem),
-            _build_compliance_context(citations),
-            max_retries=3,
-            validation_context=validation_context,
-            retry_hook=_on_retry,
-        )
+        result = runner(vuln_context, compliance_context, **runner_kwargs)
         return GuardedTriageOutcome(
             result=result,
             llm_called=True,
@@ -287,6 +315,7 @@ def run_guarded_triage(
             guardrail=None,
             retry_count=retry_counter["count"],
             citations=citations,
+            redaction_audit=audit_meta,
         )
     except (InstructorRetryException, ValidationError) as exc:
         # 重试耗尽：记录结构化日志并安全降级，绝不向调用方抛 500
@@ -329,5 +358,6 @@ def run_guarded_triage(
             citations=citations,
             error=error_message,
             degraded=True,
+            redaction_audit=audit_meta,
         )
 

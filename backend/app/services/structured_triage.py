@@ -31,6 +31,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.core.sanitizer import (  # noqa: E402
+    RequestSanitizer,
+    log_sanitizer_outbound,
+)
 from app.schemas.triage import VulnTriageResult  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -84,6 +88,7 @@ def run_structured_triage(
     max_retries: int = 3,
     validation_context: dict | None = None,
     retry_hook=None,
+    sanitizer: RequestSanitizer | None = None,
 ) -> VulnTriageResult:
     """调用 LLM 网关做结构化研判，返回通过全部硬校验的 VulnTriageResult。
 
@@ -95,6 +100,13 @@ def run_structured_triage(
         create 参数名为 context=，validation_context= 会被静默忽略，
         这里显式映射，切勿改回）；供离线版本存在性硬校验回调使用。
       - retry_hook：每次校验失败触发一次的无参回调（用于统计重试次数）。
+
+    Day 13 扩展：
+      - sanitizer：请求级脱敏器（HTTP 链路由 run_guarded_triage 传入并
+        已完成脱敏，此处 sanitize 为幂等兜底）；未传入时（离线脚本直调）
+        创建独立实例，保证任何结构化调用外发前都经过脱敏；
+      - 真正发起 API 请求前打印 [SANITIZER_OUTBOUND] 完整外发 messages；
+      - LLM 输出（含 rationale 中回显的占位符）返回前统一本地还原。
     """
     model = os.getenv("LLM_MODEL", "")
     if not model:
@@ -141,17 +153,29 @@ def run_structured_triage(
         f"【合规条款（含 parent_id）】\n{compliance_context}\n\n"
         "请输出结构化研判 JSON。source_parent_ids 只能取上文出现过的 parent_id。"
     )
-    return client.chat.completions.create(
+    # Day 13：外发前统一脱敏（幂等：上游已脱敏时占位符不会被二次匹配）
+    sanitizer = sanitizer if sanitizer is not None else RequestSanitizer()
+    messages = [
+        {"role": "system", "content": sanitizer.sanitize(_SYSTEM_PROMPT)},
+        {"role": "user", "content": sanitizer.sanitize(user_prompt)},
+    ]
+    log_sanitizer_outbound(
+        messages, sanitizer, channel="triage.structured", model=model
+    )
+    result = client.chat.completions.create(
         model=model,
         response_model=VulnTriageResult,
         max_retries=max_retries,
         context=validation_context,
         temperature=0.2,
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
+        messages=messages,
     )
+    # Day 13：LLM 输出本地还原（rationale 等文本字段可能回显占位符）
+    for field_name in ("rationale", "pkg_name", "recommended_version"):
+        value = getattr(result, field_name, None)
+        if isinstance(value, str):
+            setattr(result, field_name, sanitizer.desanitize(value))
+    return result
 
 
 if __name__ == "__main__":
