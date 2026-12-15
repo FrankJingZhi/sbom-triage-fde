@@ -26,17 +26,16 @@ logging.basicConfig(
 )
 logging.getLogger("app").setLevel(logging.INFO)
 
-from fastapi import FastAPI, HTTPException  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from sqlalchemy import text  # noqa: E402
 
+from app.api.batch_triage import router as batch_triage_router  # noqa: E402
 from app.api.compliance import router as compliance_router  # noqa: E402
 from app.api.documents import router as documents_router  # noqa: E402
 from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
 from app.api.triage import router as triage_router  # noqa: E402
 from app.api.vulns import router as vulns_router  # noqa: E402
-from app.db.session import engine  # noqa: E402
 
 app = FastAPI(title="SBOM Triage FDE API")
 
@@ -63,16 +62,16 @@ app.include_router(vulns_router)
 app.include_router(hitl_router)
 # Day 12：按租户/密级入库合规文档（internal_0day 仅 sec_auditor 可上传）
 app.include_router(compliance_router)
+# Day 16：批量异步研判投递 + 任务进度查询（Celery + Redis）
+app.include_router(batch_triage_router)
 
 
 @app.get("/health")
 def health() -> dict:
-    """健康检查：实际执行 SELECT 1 探测数据库连通性。"""
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-    except Exception as exc:  # 数据库不可达时返回 503，便于探活区分
-        raise HTTPException(
-            status_code=503, detail=f"database unavailable: {exc}"
-        ) from exc
-    return {"status": "ok", "db": "connected"}
+    """Day 16 轻量健康检查：不做任何 DB/Redis/LLM 操作，直接返回。
+
+    批量研判由 Celery Worker 独立进程消费，API 进程必须保持轻载；
+    /health 作为并发验收探针（20 次高频请求最大耗时 < 50ms），
+    严禁在此挂重型依赖探测（DB 连通性由 docker healthcheck 负责）。
+    """
+    return {"status": "ok"}

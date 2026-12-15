@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "celery>=5.7.0",
     "fastapi>=0.165.0",
     "instructor>=1.18.0",
     "numpy>=2.4.6",
@@ -17,6 +18,7 @@ dependencies = [
     "pymupdf>=2.2",
     "python-multipart>=0.0.34",
     "rapidocr-onnxruntime>=1.4.4",
+    "redis>=8.2.1",
     "reportlab>=5.1.2",
     "sqlalchemy>=2.1.9",
     "uvicorn[standard]>=0.55.0",
