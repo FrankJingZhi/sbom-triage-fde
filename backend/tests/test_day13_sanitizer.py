@@ -152,6 +152,8 @@ class TestSanitizeAllFourKinds:
     def test_more_secret_patterns_and_rfc1918_coverage(self):
         secrets = [
             "LTAI5tFakeAliyunKey123456",
+            "AKIA_MOCK_TEST_9876543210",       # 含下划线的非标准 mock Key（容错分支）
+            "ASIAIOSFODNN7EXAMPLE",            # AWS STS 临时凭证前缀
             "sk-abcdefghijklmnopqrstuvwx",
             "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1",
             "glpat-" + "x9Y8z7W6v5U4t3S2r1Q0",
@@ -172,6 +174,46 @@ class TestSanitizeAllFourKinds:
         sanitizer = RequestSanitizer()
         assert sanitizer.sanitize(text) == text
         assert sanitizer.get_audit_records() == []
+
+    def test_nonstandard_underscore_aksk_variants_redacted(self):
+        """AKSK 容错分支：含下划线的非标准 AKIA/ASIA 变体同样整体脱敏，
+        标准 20 位 Key 行为不回退，短前缀 / 尾随下划线不误吞。"""
+        variants = [
+            "AKIA_MOCK_TEST_9876543210",
+            "ASIA_MOCK_TEST_9876543210",
+            "AKIA_MOCKTEST9876543210",
+        ]
+        for key in variants:
+            sanitizer = RequestSanitizer()
+            sanitized = sanitizer.sanitize(f"排查用模拟 AK：{key}，请确认。")
+            assert key not in sanitized
+            assert "__AKSK_1__" in sanitized
+            records = sanitizer.get_audit_records()
+            assert records[0]["original"] == key
+            assert sanitizer.desanitize(sanitized) == f"排查用模拟 AK：{key}，请确认。"
+        # 标准 Key 严格分支优先：占位符与还原行为与既有完全一致
+        sanitizer = RequestSanitizer()
+        assert sanitizer.sanitize(FAKE_AKSK) == "__AKSK_1__"
+        # 尾随下划线不被吞（还原后语境完整）；过短前缀不触发
+        sanitizer = RequestSanitizer()
+        text = "AKIA_MOCK_TEST_9876543210_ 与 AKIA_SHORT_1 与 AKIAMOCK"
+        sanitized = sanitizer.sanitize(text)
+        assert "AKIA_SHORT_1" in sanitized and "AKIAMOCK" in sanitized
+        assert sanitizer.desanitize(sanitized) == text
+
+    def test_markdown_escaped_git_url_redacted_whole(self):
+        """GIT 容忍 Markdown 反斜杠转义 scheme：https\\:// 整链占位，
+        仓库路径绝不明文外发；desanitize 无损还原（含反斜杠）。"""
+        escaped = "https\\://git.mock-corp.internal/sec/demo-app.git"
+        text = f"仓库 [{escaped}]({escaped}) 的依赖风险"
+        sanitizer = RequestSanitizer()
+        sanitized = sanitizer.sanitize(text)
+        assert escaped not in sanitized
+        assert "git.mock-corp.internal" not in sanitized
+        assert "/sec/demo-app.git" not in sanitized
+        assert sanitized.count("__GIT_1__") == 2
+        assert "__HOST_" not in sanitized  # host 被 GIT 整体吞并，不拆碎
+        assert sanitizer.desanitize(sanitized) == text
 
 
 # ---------------------------------------------------------------------------

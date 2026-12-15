@@ -29,7 +29,7 @@ from app.core.injection_guard import (
     INJECTION_REFUSAL_MESSAGE,
     detect_prompt_injection,
 )
-from app.core.sanitizer import RequestSanitizer
+from app.core.sanitizer import RequestSanitizer, merge_audit_payloads
 from app.schemas.triage import VulnTriageResult
 from app.services.embedding import get_embedding_client
 from app.services.structured_triage import run_structured_triage
@@ -156,6 +156,9 @@ class GuardedTriageOutcome:
     error: str | None = None
     # Day 13：请求级脱敏审计记录（placeholder/type，不含原文；供 SSE 审计帧）
     redaction_audit: list[dict[str, str]] = field(default_factory=list)
+    # Day 15：精确位置映射审计载荷（original/sanitized 切片区间 + 分类统计），
+    # 仅在真实外发 LLM 的链路填充；拒答/短路链路恒为 None（绝不推审计帧）。
+    redaction_audit_payload: dict[str, Any] | None = None
 
 
 def _manual_review_fallback(
@@ -320,9 +323,15 @@ def run_guarded_triage(
     # 保证追问中的敏感值也进入本请求映射，LLM 回显时可被本地还原）。
     if question and question.strip():
         sanitizer.sanitize(question.strip())
-    vuln_context = sanitizer.sanitize(_build_vuln_context(vuln, ecosystem))
-    compliance_context = sanitizer.sanitize(_build_compliance_context(citations))
-    # 仅带 type/placeholder 的审计元信息（原文绝不下发前端）
+    # Day 15：sanitize_with_audit 与 sanitize 输出严格等价，同时产出
+    # 精确 orig/sanitized 切片区间；两段外发上下文合并为全量审计载荷
+    # （固定指令样板不含敏感模式，不计入审计文本）。
+    vuln_audit = sanitizer.sanitize_with_audit(_build_vuln_context(vuln, ecosystem))
+    compliance_audit = sanitizer.sanitize_with_audit(_build_compliance_context(citations))
+    vuln_context = vuln_audit["sanitized_text"]
+    compliance_context = compliance_audit["sanitized_text"]
+    audit_payload = merge_audit_payloads([vuln_audit, compliance_audit])
+    # 仅带 type/placeholder 的审计元信息（records 键兼容 Day 13 契约）
     audit_meta = [
         {"type": r["type"], "placeholder": r["placeholder"]}
         for r in sanitizer.get_audit_records()
@@ -346,6 +355,7 @@ def run_guarded_triage(
             retry_count=retry_counter["count"],
             citations=citations,
             redaction_audit=audit_meta,
+            redaction_audit_payload=audit_payload,
         )
     except (InstructorRetryException, ValidationError) as exc:
         # 重试耗尽：记录结构化日志并安全降级，绝不向调用方抛 500
@@ -389,5 +399,6 @@ def run_guarded_triage(
             error=error_message,
             degraded=True,
             redaction_audit=audit_meta,
+            redaction_audit_payload=audit_payload,
         )
 

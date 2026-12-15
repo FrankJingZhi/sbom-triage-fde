@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { openTriageStream, TriageStreamError } from '../api/client'
 import HitlApprovalCard from './HitlApprovalCard'
+import RedactionAuditModal from './RedactionAuditModal'
 import type {
   Citation,
   HitlPendingFrame,
+  RedactionAuditPayload,
   SSEErrorFrame,
   TriageDone,
   TriageErrorKind,
@@ -158,6 +160,10 @@ export default function TriagePanel({
   const [structured, setStructured] = useState<TriageResultFrame | null>(null)
   const [hitlPending, setHitlPending] = useState<HitlPendingFrame | null>(null)
   const [done, setDone] = useState<TriageDone | null>(null)
+  // Day 15：安全脱敏审计载荷——仅绑定当次研判的内存 State，
+  // 绝不写入 localStorage / sessionStorage，绝不 console.log 打印明文
+  const [redactionAudit, setRedactionAudit] = useState<RedactionAuditPayload | null>(null)
+  const [auditOpen, setAuditOpen] = useState(false)
   // Day 9：仅 DEV 可见的调试开关（故障注入 + 结构化流切换），默认不影响正常请求
   const [devChaos, setDevChaos] = useState<'' | 'http_500' | 'mid_stream_error'>('')
   const [devEndpoint, setDevEndpoint] = useState<'stream' | 'structured-stream'>('stream')
@@ -183,6 +189,8 @@ export default function TriagePanel({
     setStructured(null)
     setHitlPending(null)
     setDone(null)
+    setRedactionAudit(null)
+    setAuditOpen(false)
     setStopped(false)
     setRunning(true)
     if (request.question !== undefined) {
@@ -244,6 +252,10 @@ export default function TriagePanel({
             break
           case 'hitl_pending':
             setHitlPending(payload as HitlPendingFrame)
+            break
+          case 'redaction_audit':
+            // Day 15：与 sources 同级前置推送的精确位置映射审计帧
+            setRedactionAudit(payload as RedactionAuditPayload)
             break
           case 'done':
             setDone(payload as TriageDone)
@@ -398,6 +410,25 @@ export default function TriagePanel({
             ref={answerRef}
             className='min-h-0 flex-1 overflow-y-auto px-3 py-2'
           >
+            {redactionAudit && (
+              <div className='mb-2'>
+                <button
+                  className={
+                    'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ' +
+                    (redactionAudit.total_redactions > 0
+                      ? 'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                      : 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100')
+                  }
+                  title='查看本次外发 LLM 前的安全脱敏左右分栏对比'
+                  onClick={() => setAuditOpen(true)}
+                >
+                  <span aria-hidden='true'>🛡</span>
+                  {redactionAudit.total_redactions > 0
+                    ? '已脱敏 ' + redactionAudit.total_redactions + ' 处 · 查看对比'
+                    : '未检出敏感资产 · 安全放行'}
+                </button>
+              </div>
+            )}
             {askedQuestion && (
               <div className='mb-2 rounded border border-indigo-100 bg-indigo-50/60 px-2 py-1 text-[12px] text-indigo-800'>
                 追问：{askedQuestion}
@@ -559,6 +590,13 @@ export default function TriagePanel({
           </button>
         </div>
       </div>
+
+      {auditOpen && redactionAudit && (
+        <RedactionAuditModal
+          audit={redactionAudit}
+          onClose={() => setAuditOpen(false)}
+        />
+      )}
     </div>
   )
 }

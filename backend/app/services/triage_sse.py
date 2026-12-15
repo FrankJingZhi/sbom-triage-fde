@@ -106,11 +106,14 @@ async def _stream_structured_frames(
     request: Request | None = None,
     scope: AccessScope | None = None,
 ) -> AsyncIterator[str]:
-    """内部帧生成器：meta -> citations -> triage_result -> (hitl_pending)
-    -> (redaction_audit) -> done。
+    """内部帧生成器：meta -> citations -> sources -> (redaction_audit)
+    -> triage_result -> (hitl_pending) -> done。
 
-    Day 13：请求级 RequestSanitizer 贯穿护栏结构化链路；redaction_audit
-    为可选新增帧（仅命中脱敏时推送，置于 done 之前），既有帧名与顺序不变。
+    Day 13：请求级 RequestSanitizer 贯穿护栏结构化链路。
+    Day 15：redaction_audit 前置到 sources 之后、triage_result 之前推送
+    （与 sources 同级的顶层事件），data 为精确位置映射 audit_payload +
+    records 元信息（兼容 Day 13）；仅真实外发 LLM 的链路推送，拒答/短路
+    链路绝不推送（审计原文绝不在拒答链路下发）。既有帧名与相对顺序不变。
     """
     started = time.perf_counter()
     model = os.getenv("LLM_MODEL", "")
@@ -167,6 +170,15 @@ async def _stream_structured_frames(
     # Day 14：同内容 sources 别名帧（拒答/零召回时严格为 sources: []，
     # 且先于任何拒答文案与 triage_result 推送）
     yield _sources_frame(outcome.citations)
+
+    # Day 15：安全脱敏审计帧——与 sources 同级前置推送（先于任何研判结论），
+    # data = audit_payload（original/sanitized 精确切片区间）+ records 元信息。
+    # 仅 LLM 真实外发链路携带载荷；拒答/短路链路 payload 为 None 不推送。
+    if outcome.redaction_audit_payload is not None:
+        yield _sse_frame(
+            "redaction_audit",
+            {**outcome.redaction_audit_payload, "records": outcome.redaction_audit},
+        )
 
     # Day 14：结构化安全审计（身份/召回数/LLM/拒答全记录，验收可核查）
     log_security_audit(
@@ -238,9 +250,6 @@ async def _stream_structured_frames(
                 "proposal": proposal,
             },
         )
-        # Day 13：脱敏审计元信息（仅 type/placeholder，不含原文；可选帧）
-        if outcome.redaction_audit:
-            yield _sse_frame("redaction_audit", {"records": outcome.redaction_audit})
         yield _sse_frame(
             "done",
             {
@@ -252,9 +261,6 @@ async def _stream_structured_frames(
         return
 
     # 4. 未命中 HITL：正常收尾（不建单，低危自动处置不在 Day 8 范围）
-    # Day 13：脱敏审计元信息（仅命中脱敏时推送，绝不破坏既有帧解析）
-    if outcome.redaction_audit:
-        yield _sse_frame("redaction_audit", {"records": outcome.redaction_audit})
     yield _sse_frame(
         "done",
         {

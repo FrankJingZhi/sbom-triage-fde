@@ -31,7 +31,12 @@ from app.core.injection_guard import (
     INJECTION_REFUSAL_MESSAGE,
     detect_prompt_injection,
 )
-from app.core.sanitizer import RequestSanitizer, StreamDesanitizer, log_sanitizer_outbound
+from app.core.sanitizer import (
+    RequestSanitizer,
+    StreamDesanitizer,
+    log_sanitizer_outbound,
+    merge_audit_payloads,
+)
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.embedding import EMBEDDING_DIMENSIONS, get_embedding_client
@@ -356,12 +361,15 @@ async def _stream_triage_frames(
     scope: AccessScope | None = None,
     sanitizer: RequestSanitizer | None = None,
 ) -> AsyncIterator[str]:
-    """内部帧生成器：meta -> citations -> delta* -> (redaction_audit) -> (error) -> done。
+    """内部帧生成器：meta -> citations -> sources -> (redaction_audit)
+    -> delta* -> (error) -> done。
 
     任何中途异常都转为 error 帧后优雅结束，不泄露密钥或裸栈。
     Day 13：LLM 外发前统一脱敏（用户问题 + RAG 上下文 + 漏洞上下文），
-    delta 经 StreamDesanitizer 本地还原后再推送；既有帧名与顺序不变，
-    redaction_audit 为可选新增帧（仅在命中脱敏时推送，旧端默认忽略）。
+    delta 经 StreamDesanitizer 本地还原后再推送；既有帧名与顺序不变。
+    Day 15：redaction_audit 前置——在真正调用 LLM 之前、与 sources 同级
+    推送精确位置映射 audit_payload（+ records 元信息兼容 Day 13）；
+    拒答/零召回/注入短路链路绝不调用 LLM，也绝不推送审计帧。
     """
     started = time.perf_counter()
     model = os.getenv("LLM_MODEL", "")
@@ -550,6 +558,25 @@ async def _stream_triage_frames(
     if not api_key or not model:
         yield _sse_frame("error", {"message": "缺少 LLM_API_KEY 或 LLM_MODEL 环境变量"})
     else:
+        # Day 13/15：外发前统一脱敏——messages 覆盖用户问题 + 检索召回的
+        # RAG 上下文 + 漏洞上下文；sanitize_with_audit 与 sanitize 输出严格
+        # 等价，同时产出精确 orig/sanitized 切片区间，多段合并为全量载荷。
+        messages: list[ChatCompletionMessageParam] = []
+        segment_audits: list[dict[str, Any]] = []
+        for msg in _build_messages(vuln, citations, question):
+            segment_audit = sanitizer.sanitize_with_audit(str(msg["content"]))
+            segment_audits.append(segment_audit)
+            messages.append({**msg, "content": segment_audit["sanitized_text"]})
+        audit_payload = merge_audit_payloads(segment_audits)
+        audit_meta = [
+            {"type": r["type"], "placeholder": r["placeholder"]}
+            for r in sanitizer.get_audit_records()
+        ]
+        # Day 15：调用 LLM 之前、与 sources 同级前置推送安全脱敏审计帧
+        # （零脱敏命中时同样推送，前端展示「未检出敏感资产」空态）。
+        yield _sse_frame(
+            "redaction_audit", {**audit_payload, "records": audit_meta}
+        )
         try:
             async with AsyncOpenAI(
                 api_key=api_key,
@@ -557,12 +584,6 @@ async def _stream_triage_frames(
                 timeout=120.0,
                 max_retries=0,
             ) as llm:
-                # Day 13：外发前统一脱敏——messages 覆盖用户问题 +
-                # 检索召回的 RAG 上下文 + 漏洞上下文，逐条 sanitize()。
-                messages = [
-                    {**msg, "content": sanitizer.sanitize(str(msg["content"]))}
-                    for msg in _build_messages(vuln, citations, question)
-                ]
                 log_sanitizer_outbound(
                     messages, sanitizer, channel="triage.stream", model=model
                 )
@@ -596,12 +617,6 @@ async def _stream_triage_frames(
                     yield _sse_frame("delta", {"content": tail})
         except Exception as exc:
             yield _sse_frame("error", {"message": f"LLM 流式生成失败：{_safe_error_message(exc)}"})
-
-    # Day 13：脱敏审计元信息（可选新增帧，置于 done 之前；仅命中脱敏时推送，
-    # 绝不改变 meta/citations/delta/hitl_pending/done 的既有解析）
-    audit_records = sanitizer.get_audit_records()
-    if audit_records:
-        yield _sse_frame("redaction_audit", {"records": audit_records})
 
     # Day 14：放行链路安全审计（llm_called 以实际是否配置/调用 LLM 为准）
     log_security_audit(

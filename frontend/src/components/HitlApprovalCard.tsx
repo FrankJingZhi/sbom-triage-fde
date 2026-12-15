@@ -59,7 +59,7 @@ export default function HitlApprovalCard({ pending }: HitlApprovalCardProps) {
       const res = await approveHitl({
         approval_id: pending.approval_id,
         decision,
-        reviewer: 'sec_auditor',
+        // reviewer 不再由前端传入：后端强制取验签 JWT 用户名（Day 14）
         // 通过：始终提交用户编辑后的最新动作与目标版本（空串由后端回退提案值）
         ...(decision === 'approved'
           ? {

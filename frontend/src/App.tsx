@@ -1,12 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ErrorBoundary from './components/ErrorBoundary';
+import LoginModal from './components/LoginModal';
 import PdfPanel from './components/PdfPanel';
 import TriagePanel, { type TriageRequest } from './components/TriagePanel';
 import VulnPanel from './components/VulnPanel';
 import { API_BASE_URL } from './api/client';
+import { logout, restoreSession, useAuth, type AuthSession } from './lib/auth';
 import type { ActiveSource, Citation, VulnItem } from './types/triage';
 
-export default function App() {
+const ROLE_LABEL: Record<string, string> = {
+  dev_team_a: '研发',
+  sec_auditor: '安全审计',
+};
+
+/** 主工作区：以 session.sessionId 作为 remount key 挂载。
+ *  退出登录 / 切换账号 / 401 失效时整树卸载，内存中的对话记录、
+ *  当前研判流状态（SSE 由 cleanup abort）与 Day 15 redaction_audit
+ *  审计缓存全部销毁，杜绝跨租户残留信息同屏泄露。 */
+function Workspace({ session }: { session: AuthSession }) {
   const [selectedVuln, setSelectedVuln] = useState<VulnItem | null>(null);
   const [triageRequest, setTriageRequest] = useState<TriageRequest | null>(null);
   const [activeSource, setActiveSource] = useState<ActiveSource | null>(null);
@@ -58,6 +69,9 @@ export default function App() {
     setTriageRequest({ vuln, nonce: nonceRef.current, question });
   }, []);
 
+  const user = session.user;
+  const isAuditor = user.role === 'sec_auditor';
+
   return (
     <div className="flex h-screen flex-col bg-slate-100 text-slate-900">
       <header className="flex h-11 shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-4">
@@ -66,6 +80,41 @@ export default function App() {
           漏洞去噪 · 依赖传染路径 · SSE 流式研判 · PDF 溯源高亮
         </span>
         <span className="ml-auto font-mono text-[10px] text-slate-300">{API_BASE_URL}</span>
+        {/* 身份状态条：仅展示后端 /api/auth/login、/api/auth/me 返回的基础信息 */}
+        <div className="flex shrink-0 items-center gap-2 border-l border-slate-200 pl-3">
+          <span
+            className={
+              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ' +
+              (isAuditor
+                ? 'border-violet-300 bg-violet-50 text-violet-700'
+                : 'border-emerald-300 bg-emerald-50 text-emerald-700')
+            }
+            title={
+              '租户：' + user.tenant_id +
+              ' · 可见密级：' + user.allowed_classifications.join(' / ')
+            }
+          >
+            <span className={'h-1.5 w-1.5 rounded-full ' + (isAuditor ? 'bg-violet-500' : 'bg-emerald-500')} />
+            <span className="font-mono">{user.username}</span>
+            <span className="font-normal opacity-75">
+              · {user.tenant_id} / {ROLE_LABEL[user.role] ?? user.role}
+            </span>
+          </span>
+          <button
+            className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100"
+            title="退出当前账号并回到登录框（对话记录与审计缓存同步清空）"
+            onClick={logout}
+          >
+            切换账号
+          </button>
+          <button
+            className="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-600 hover:bg-rose-100"
+            title="清空登录态与全部会话内存数据"
+            onClick={logout}
+          >
+            退出登录
+          </button>
+        </div>
       </header>
       {!online && (
         <div
@@ -106,4 +155,29 @@ export default function App() {
       </main>
     </div>
   );
+}
+
+/** 登录门禁：无会话时只渲染登录框（工作区不挂载，任何业务接口不会被触发）；
+ *  会话存在时挂载工作区；任意接口 401 -> session 清空 -> 工作区卸载 + 登录框弹出。 */
+export default function App() {
+  const { session, expired } = useAuth();
+
+  // 刷新页面后用 sessionStorage 中的 Token 真实调用 GET /api/auth/me 验签
+  useEffect(() => {
+    void restoreSession();
+  }, []);
+
+  if (!session) {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center bg-slate-100">
+        <h1 className="mb-1 text-lg font-bold tracking-tight text-slate-700">
+          SBOM 合规研判工作台
+        </h1>
+        <p className="text-[12px] text-slate-400">请先登录后使用漏洞研判与合规审计功能</p>
+        <LoginModal expired={expired} />
+      </div>
+    );
+  }
+
+  return <Workspace key={session.sessionId} session={session} />;
 }

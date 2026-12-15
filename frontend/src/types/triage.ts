@@ -195,3 +195,35 @@ export interface SSEErrorFrame {
 
 /** 前端研判错误分类：离线断网 / 服务端 HTTP 异常 / 流式传输中断 */
 export type TriageErrorKind = 'offline' | 'http' | 'stream';
+
+/** ===== Day 15：安全脱敏审计（SSE event: redaction_audit） ===== */
+
+/** 敏感类型：严格对齐后端 Day 13 脱敏规则枚举（app/core/sanitizer.py） */
+export type RedactionCategory = 'AKSK' | 'GIT' | 'HOST' | 'IP';
+
+/** 单条脱敏映射：orig/sanitized 区间为 Python 切片语义（左闭右开）。
+ *  后端保证 original_text[orig_start:orig_end] === original_value 且
+ *  sanitized_text[sanitized_start:sanitized_end] === placeholder；
+ *  同一敏感值多次出现各占一条 item（复用同一占位符、区间各自独立）。 */
+export interface RedactionAuditItem {
+  id: string;
+  category: RedactionCategory;
+  placeholder: string;
+  original_value: string;
+  masked_preview: string;
+  orig_start: number;
+  orig_end: number;
+  sanitized_start: number;
+  sanitized_end: number;
+}
+
+/** redaction_audit 帧 data（与 sources 同级前置推送，先于任何 LLM 输出） */
+export interface RedactionAuditPayload {
+  original_text: string;
+  sanitized_text: string;
+  total_redactions: number;
+  counts_by_type: Partial<Record<RedactionCategory, number>>;
+  items: RedactionAuditItem[];
+  /** Day 13 兼容元信息（仅 type/placeholder，零原文） */
+  records?: { type: string; placeholder: string }[];
+}

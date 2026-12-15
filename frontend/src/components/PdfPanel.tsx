@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Document, Page } from 'react-pdf';
-import { documentUrl } from '../api/client';
+import { fetchDocumentPdf } from '../api/client';
 import type { ActiveSource } from '../types/triage';
 
 interface PdfPanelProps {
@@ -24,9 +24,36 @@ export default function PdfPanel({ source }: PdfPanelProps) {
   const [focusKey, setFocusKey] = useState(0);
   const [pageReady, setPageReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // Day 12：PDF 经 authFetch 携带 Bearer Token 拉取为字节流（内存态，绝不落 Storage），
+  // react-pdf 以 { data } 渲染，避免裸 URL 请求缺失 Authorization 头
+  const [pdfData, setPdfData] = useState<ArrayBuffer | null>(null);
   const highlightRef = useRef<HTMLDivElement | null>(null);
 
   const docName = source?.doc_name ?? null;
+
+  // 文档切换：鉴权拉取 PDF 字节流；组件卸载 / 换文档时丢弃过期响应
+  useEffect(() => {
+    if (!docName) {
+      setPdfData(null);
+      return;
+    }
+    let cancelled = false;
+    setPdfData(null);
+    setLoadError(null);
+    setNumPages(0);
+    fetchDocumentPdf(docName)
+      .then((data) => {
+        if (!cancelled) setPdfData(data);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [docName]);
 
   // 激活溯源变化：切换文档/页码，并触发一次聚焦动效
   useEffect(() => {
@@ -122,10 +149,16 @@ export default function PdfPanel({ source }: PdfPanelProps) {
               在此定位合规原文并高亮对应条款。
             </p>
           </div>
+        ) : loadError ? (
+          <div className="py-16 text-center text-sm text-rose-500">
+            PDF 加载失败：{loadError}
+          </div>
+        ) : !pdfData ? (
+          <div className="py-16 text-center text-sm text-slate-400">PDF 加载中…</div>
         ) : (
           <Document
             key={docName}
-            file={documentUrl(docName)}
+            file={pdfData}
             onLoadSuccess={(pdf) => {
               setNumPages(pdf.numPages);
               setLoadError(null);

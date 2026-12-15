@@ -6,23 +6,47 @@ import type {
   TriageStreamPayload,
   VulnListResponse,
 } from '../types/triage';
+import { authFetch, API_BASE_URL } from '../lib/auth';
 import { consumeSSEStream, type SSEFrame } from '../utils/sse';
 
-/** API Base URL：Vite 环境变量 VITE_API_BASE_URL，默认本机 8000 */
-export const API_BASE_URL: string =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://127.0.0.1:8000';
+// 统一从 lib/auth 出口，旧引用（App / PdfPanel）无需感知模块迁移
+export { API_BASE_URL };
 
-/** 只读 PDF 地址：GET /api/documents/{doc_name} */
+/** 只读 PDF 地址：GET /api/documents/{doc_name}（需 Bearer Token，见 fetchDocumentPdf） */
 export function documentUrl(docName: string): string {
   return API_BASE_URL + '/api/documents/' + encodeURIComponent(docName);
+}
+
+/** 鉴权拉取 PDF 字节流：react-pdf 以 { data } 渲染，避免裸 URL 无 Authorization 头。
+ *  401 由 authFetch 全局拦截（清 Token + 弹登录框）；其余非 2xx 抛错由面板展示。 */
+export async function fetchDocumentPdf(docName: string): Promise<ArrayBuffer> {
+  const res = await authFetch(documentUrl(docName));
+  if (!res.ok) {
+    let detail = 'HTTP ' + res.status;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // PDF 接口错误体可能非 JSON，保留状态码描述
+    }
+    throw new Error('PDF 获取失败：' + detail);
+  }
+  return res.arrayBuffer();
 }
 
 /** GET /api/vulns（可选 dep_scope 过滤；Day 12：scope_counts 为当前角色可见范围内的统计） */
 export async function fetchVulns(depScope?: DepScope): Promise<VulnListResponse> {
   const qs = depScope ? '?dep_scope=' + encodeURIComponent(depScope) : '';
-  const res = await fetch(API_BASE_URL + '/api/vulns' + qs);
+  const res = await authFetch(API_BASE_URL + '/api/vulns' + qs);
   if (!res.ok) {
-    throw new Error('GET /api/vulns 失败：HTTP ' + res.status);
+    let detail = 'HTTP ' + res.status;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // 非 JSON 错误体，保留状态码描述
+    }
+    throw new Error('GET /api/vulns 失败：' + detail);
   }
   return (await res.json()) as VulnListResponse;
 }
@@ -48,13 +72,14 @@ export interface TriageStreamOptions {
   chaosMode?: 'http_500' | 'mid_stream_error';
 }
 
-/** POST /api/v1/triage/{stream|structured-stream}：fetch + ReadableStream 消费 SSE。
+/** POST /api/v1/triage/{stream|structured-stream}：authFetch + ReadableStream 消费 SSE。
  *
  * Day 9 错误契约（绝不白屏，全部转为 TriageStreamError 供 UI 渲染错误卡片）：
  *  (a) fetch 网络异常（DevTools Offline / 断网）      -> kind='offline'
  *  (b) 非 2xx HTTP 状态码（如模拟 500）              -> kind='http'（带 status）
  *  (c) SSE 读流中途异常                               -> kind='stream'
  * 流内 event: error 帧由调用方在 onFrame 中自行处理。
+ * Day 12：Authorization 头由 authFetch 统一附加；401 触发全局登录门禁。
  */
 export async function openTriageStream(
   payload: TriageStreamPayload,
@@ -71,7 +96,7 @@ export async function openTriageStream(
 
   let res: Response;
   try {
-    res = await fetch(API_BASE_URL + '/api/v1/triage/' + endpoint, {
+    res = await authFetch(API_BASE_URL + '/api/v1/triage/' + endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
@@ -123,12 +148,13 @@ export class HitlConflictError extends Error {
  *
  * - 200 -> HitlApproveResponse（含工单 ID 与最终落库版本）；
  * - 409 -> HitlConflictError（该挂起单已处理，防重复提交）；
- * - 其他非 2xx / 网络异常 -> 普通 Error，由卡片内联展示，不触发全局横幅。
+ * - 其他非 2xx / 网络异常 -> 普通 Error，由卡片内联展示，不触发全局横幅；
+ * - reviewer 由后端强制取验签 JWT 用户名，前端不传身份字段。
  */
 export async function approveHitl(
   payload: HitlApprovePayload,
 ): Promise<HitlApproveResponse> {
-  const res = await fetch(API_BASE_URL + '/api/hitl/approve', {
+  const res = await authFetch(API_BASE_URL + '/api/hitl/approve', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
