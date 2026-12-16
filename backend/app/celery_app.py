@@ -54,6 +54,11 @@ celery_app.conf.update(
     result_extended=True,
     # 结果保留 1 小时，与进度 Key TTL 对齐
     result_expires=3600,
+    # Redis broker 默认 visibility_timeout=1h：real 模式大批量（数百条 LLM 研判）
+    # 可能超过 1h，超时会被误判丢失而重复投递。拉大到 24h 与上传进度 TTL 对齐；
+    # Worker 被强杀（kill -9）后任务最长 24h 才会自动重投递，日常重启用 Ctrl+C
+    # 温关停（立即归还队列）。
+    broker_transport_options={"visibility_timeout": 86400},
 )
 
 

@@ -8,7 +8,7 @@
      跳过 LLM；HITL 命中仅写 hitl_approvals(pending)（create_pending_approval）；
   3. 投递接口：401（无 Token）、403（伪造 tenant_id）、202 契约与
      delay 透传 JWT 的 tenant_id/role；
-  4. 进度查询：跨租户 404（不泄露存在性）、本租户 200 合并 Celery 状态、
+  4. 进度查询：跨租户 403（Day 17 升级，原 404）、本租户 200 合并 Celery 状态、
      进度过期后 result_extended kwargs 兜底归属校验、归属未知 fail-closed 404；
   5. /health 轻量：DB engine.connect 被禁用时仍 200 {"status":"ok"}；
   6. 进度 Key/TTL 契约：sbom:batch:{task_id}:progress，TTL 3600。
@@ -315,13 +315,13 @@ def _progress_payload(tenant="tenant_a", status="RUNNING"):
     }
 
 
-def test_status_cross_tenant_404(client, dev_token, monkeypatch):
+def test_status_cross_tenant_403(client, dev_token, monkeypatch):
     monkeypatch.setattr(batch_api, "read_progress", lambda tid: _progress_payload("tenant_other"))
     monkeypatch.setattr(batch_api, "_get_task_meta", lambda tid: {"status": "STARTED"})
     resp = client.get(
         "/api/triage/tasks/task-x", headers={"Authorization": f"Bearer {dev_token}"}
     )
-    assert resp.status_code == 404  # 不泄露他人任务存在性
+    assert resp.status_code == 403  # Day 17：跨租户明确 403（sec_auditor 全局审计例外）
 
 
 def test_status_own_tenant_merged(client, dev_token, monkeypatch):

@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "dev:backend": "uv --project backend run uvicorn --app-dir backend --reload-dir backend app.main:app --host 127.0.0.1 --port 8000 --reload",
+    "dev:celery": "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES PYTHONPATH=backend uv --project backend run celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=4",
     "dev:frontend": "npm --prefix frontend run dev",
     "build:frontend": "npm --prefix frontend run build",
     "test:backend": "uv --project backend run pytest -v -s"

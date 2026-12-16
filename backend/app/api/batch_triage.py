@@ -5,25 +5,42 @@
   202 + {"task_id", "batch_id", "status": "QUEUED"}；tenant_id / role
   只从验签 JWT 提取并显式透传给 Worker，绝不接受客户端传入。
 - GET /api/triage/tasks/{task_id}：合并 Celery 状态与 Redis 进度
-  （sbom:batch:{task_id}:progress）；tenant_id 归属硬校验——非本租户
-  （非全局审计角色）一律 404，不泄露他人任务的存在性。
+  （sbom:batch:{task_id}:progress）；进度不存在返回 404；tenant_id 归属
+  硬校验——非本租户一律 403（Day 17 升级，原 Day 16 为 404）。
+  显式例外：sec_auditor 为全局审计角色（resolve_access_scope 裁决
+  is_global_auditor=True），按业务允许跨租户查看任务进度。
   进度 Key 过期后兜底用 result backend 保存的 kwargs（result_extended）
-  校验归属；两处都查不到归属信息时同样 404（fail-closed）。
+  校验归属；两处都查不到归属信息时 404（fail-closed）。
+
+Day 17 新增：
+- POST /api/triage/upload：multipart/form-data 文件字段 file（.json，
+  <=50MB），流式分块写入 backend/tmp/uploads/{task_id}.json + 快速 JSON
+  合法性抽检（损坏/超限立刻删临时文件，400/413，绝不投递脏任务）；
+  初始 QUEUED 进度写 Redis（TTL 86400）后仅以 task_id/file_path/tenant_id
+  三个小字段投递 Celery，立刻 202 返回。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from app.access import reject_forged_scope_params, resolve_access_scope
 from app.auth import CurrentUser, get_current_user, log_auth_context
 from app.celery_app import celery_app
-from app.services.batch_progress import read_progress, write_progress
+from app.services.batch_progress import (
+    get_redis,
+    progress_key,
+    read_progress,
+    write_progress,
+    write_upload_progress,
+)
 from app.tasks.sbom_triage import MAX_BATCH_ITEMS, MAX_ITEM_DELAY_MS
 
 logger = logging.getLogger(__name__)
@@ -67,7 +84,12 @@ def _not_found(task_id: str) -> HTTPException:
 
 
 def _check_owner(current_user: CurrentUser, owner_tenant: str | None, task_id: str) -> None:
-    """租户归属硬校验：归属未知 fail-closed；审计角色全局可见。"""
+    """租户归属硬校验：归属未知 fail-closed 404；跨租户 403（Day 17）。
+
+    显式例外：sec_auditor 经 resolve_access_scope 裁决为全局审计角色
+    （is_global_auditor=True），按业务允许跨租户查看；其余角色严格按
+    tenant_id 隔离，不匹配一律 403。
+    """
     scope = resolve_access_scope(current_user)
     if owner_tenant is None:
         raise _not_found(task_id)
@@ -76,7 +98,10 @@ def _check_owner(current_user: CurrentUser, owner_tenant: str | None, task_id: s
             "[BATCH] 拒绝跨租户任务查询 task_id=%s requester_tenant=%s owner_tenant=%s",
             task_id, current_user.tenant_id, owner_tenant,
         )
-        raise _not_found(task_id)
+        raise HTTPException(
+            status_code=403,
+            detail=f"无权查看该任务进度：任务归属其他租户（task_id={task_id}）",
+        )
 
 
 @router.post("/batch", status_code=202)
@@ -185,4 +210,151 @@ def get_batch_task_status(
         "progress": progress,
         "result": result,
         "error": error,
+    }
+
+
+# --- Day 17：批量 SBOM 上传接口 ----------------------------------------------
+
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50MB 硬上限
+_UPLOAD_CHUNK_BYTES = 1024 * 1024    # 1MB 流式分块
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+UPLOAD_TMP_DIR = _REPO_ROOT / "backend" / "tmp" / "uploads"
+
+
+def _sniff_json_structure(path: Path) -> None:
+    """快速抽检（远小于 1s）：文件必须为合法 JSON 对象/数组且非空。
+
+    - 头部抽检：首个非空白字符必须是 '{' 或 '['，否则立刻 400；
+    - 小文件（<=1MB）整体 json.load 严格校验，损坏直接 400；
+    - 大文件尾部抽检：最后一个非空白字符必须是 '}' 或 ']'，
+      截断/损坏的尾部立刻 400（完整解析由 Worker parsing 阶段兜底，
+      失败标记 FAILED，绝不影响投递时延红线）。
+    """
+    size = path.stat().st_size
+    with path.open("rb") as fp:
+        head = fp.read(4096)
+        if not head.strip():
+            raise ValueError("文件内容为空")
+        first = head.lstrip()[:1]
+        if first not in (b"{", b"["):
+            raise ValueError("文件头部不是合法 JSON 对象/数组（须以 { 或 [ 开头）")
+        if size <= 1024 * 1024:
+            fp.seek(0)
+            try:
+                data = json.loads(fp.read().decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ValueError(f"JSON 解析失败：{exc}") from exc
+            if not isinstance(data, (dict, list)):
+                raise ValueError("JSON 顶层必须是对象或数组")
+        else:
+            fp.seek(max(0, size - 4096))
+            tail = fp.read().rstrip()
+            if not tail or tail[-1:] not in (b"}", b"]"):
+                raise ValueError("文件尾部不是合法 JSON 结束符（疑似截断/损坏）")
+
+
+@router.post("/upload", status_code=202)
+async def upload_sbom_file(
+    request: Request,
+    file: UploadFile = File(..., description="Trivy/SBOM JSON 文件（.json，<=50MB）"),
+    mode: Literal["real", "mock"] = Form("real"),
+    item_delay_ms: int = Form(0),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """批量上传：流式落盘 + 快速抽检 -> 初始 QUEUED 进度 -> 仅小字段投递 Celery。
+
+    tenant_id / role 只取验签 JWT；大 JSON 原文绝不进 Celery 参数。
+    小型调度配置（role/triage_mode/item_delay_ms）随初始进度 JSON 写 Redis，
+    Worker 启动时读取一次。
+    """
+    log_auth_context(current_user, path=request.url.path)
+    filename = file.filename or ""
+    if not filename.lower().endswith(".json"):
+        raise HTTPException(status_code=400, detail="仅接受 .json 扩展名的 SBOM 文件")
+
+    task_id = uuid.uuid4().hex
+    UPLOAD_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    file_path = UPLOAD_TMP_DIR / f"{task_id}.json"
+
+    # --- 流式分块写入 + 字节数硬限制（超限立刻删临时文件并 413） -------------
+    written = 0
+    try:
+        with file_path.open("wb") as out:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"文件超过 50MB 上限（已接收 {written} 字节），已拒绝",
+                    )
+                out.write(chunk)
+        if written == 0:
+            raise HTTPException(status_code=400, detail="上传文件为空")
+        # --- 快速合法性抽检：损坏 JSON 直接 400，严禁投递脏任务 --------------
+        try:
+            _sniff_json_structure(file_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"非法 SBOM JSON：{exc}") from exc
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
+
+    # --- 初始 QUEUED 进度（TTL 86400；含 Worker 启动所需小型调度配置） -------
+    delay_ms = max(0, min(int(item_delay_ms), MAX_ITEM_DELAY_MS))
+    try:
+        write_upload_progress(
+            task_id,
+            tenant_id=current_user.tenant_id,
+            filename=filename,
+            status="QUEUED",
+            stage="queued",
+            percent=0,
+            extra={
+                "role": current_user.role,
+                "triage_mode": mode,
+                "item_delay_ms": delay_ms,
+            },
+        )
+    except Exception as exc:
+        file_path.unlink(missing_ok=True)
+        logger.exception("[UPLOAD] 初始进度写入失败 task_id=%s", task_id)
+        raise HTTPException(
+            status_code=503, detail=f"进度存储不可用：{type(exc).__name__}"
+        ) from exc
+
+    # --- 仅 task_id / file_path / tenant_id 三个小字段投递 Celery ------------
+    from app.tasks.sbom_triage import triage_sbom_upload_task
+
+    try:
+        triage_sbom_upload_task.apply_async(
+            kwargs={
+                "task_id": task_id,
+                "file_path": str(file_path),
+                "tenant_id": current_user.tenant_id,
+            },
+            task_id=task_id,  # Celery 任务 id 与进度键 task_id 对齐
+        )
+    except Exception as exc:  # broker 不可达：干净 503 + 清理现场
+        file_path.unlink(missing_ok=True)
+        try:
+            get_redis().delete(progress_key(task_id))
+        except Exception:
+            logger.warning("[UPLOAD] 投递失败后进度清理失败 task_id=%s", task_id)
+        logger.exception("[UPLOAD] 投递失败 task_id=%s", task_id)
+        raise HTTPException(
+            status_code=503, detail=f"任务队列不可用：{type(exc).__name__}"
+        ) from exc
+
+    logger.info(
+        "[UPLOAD] queued task_id=%s tenant_id=%s role=%s mode=%s bytes=%d filename=%s",
+        task_id, current_user.tenant_id, current_user.role, mode, written, filename,
+    )
+    return {
+        "task_id": task_id,
+        "status": "QUEUED",
+        "stage": "queued",
+        "poll_url": f"/api/triage/tasks/{task_id}",
     }

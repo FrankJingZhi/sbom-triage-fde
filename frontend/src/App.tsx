@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import BatchUploadPanel from './components/BatchUploadPanel';
 import ErrorBoundary from './components/ErrorBoundary';
 import LoginModal from './components/LoginModal';
 import PdfPanel from './components/PdfPanel';
@@ -6,6 +7,7 @@ import TriagePanel, { type TriageRequest } from './components/TriagePanel';
 import VulnPanel from './components/VulnPanel';
 import { API_BASE_URL } from './api/client';
 import { logout, restoreSession, useAuth, type AuthSession } from './lib/auth';
+import { readStoredTaskId } from './lib/batchTask';
 import type { ActiveSource, Citation, VulnItem } from './types/triage';
 
 const ROLE_LABEL: Record<string, string> = {
@@ -21,6 +23,10 @@ function Workspace({ session }: { session: AuthSession }) {
   const [selectedVuln, setSelectedVuln] = useState<VulnItem | null>(null);
   const [triageRequest, setTriageRequest] = useState<TriageRequest | null>(null);
   const [activeSource, setActiveSource] = useState<ActiveSource | null>(null);
+  // Day 17：批量上传抽屉开关（收起时面板卸载，轮询定时器/在途请求由 cleanup 清理）
+  // 刷新恢复：localStorage 有活跃任务（进行中或刚完成）时自动展开抽屉，
+  // 避免「刷新后进度条消失」——任务仍在 Worker 执行，面板挂载即恢复轮询。
+  const [batchOpen, setBatchOpen] = useState<boolean>(() => readStoredTaskId() !== null);
   const nonceRef = useRef(0);
 
   // Day 9：监听浏览器 online/offline，离线时顶部横幅提示（保留本地视图不清空）
@@ -79,7 +85,19 @@ function Workspace({ session }: { session: AuthSession }) {
         <span className="text-[11px] text-slate-400">
           漏洞去噪 · 依赖传染路径 · SSE 流式研判 · PDF 溯源高亮
         </span>
-        <span className="ml-auto font-mono text-[10px] text-slate-300">{API_BASE_URL}</span>
+        <button
+          className={
+            'ml-auto rounded border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ' +
+            (batchOpen
+              ? 'border-sky-300 bg-sky-50 text-sky-700'
+              : 'border-slate-300 text-slate-600 hover:bg-slate-100')
+          }
+          title="批量 SBOM 上传与分阶段实时研判进度（Celery 异步任务）"
+          onClick={() => setBatchOpen((v) => !v)}
+        >
+          批量上传{batchOpen ? ' ▸' : ' ◂'}
+        </button>
+        <span className="font-mono text-[10px] text-slate-300">{API_BASE_URL}</span>
         {/* 身份状态条：仅展示后端 /api/auth/login、/api/auth/me 返回的基础信息 */}
         <div className="flex shrink-0 items-center gap-2 border-l border-slate-200 pl-3">
           <span
@@ -152,6 +170,13 @@ function Workspace({ session }: { session: AuthSession }) {
             />
           </ErrorBoundary>
         </section>
+        {batchOpen && (
+          <section className="w-[320px] shrink-0 border-l border-slate-200">
+            <ErrorBoundary label="批量上传进度面板">
+              <BatchUploadPanel />
+            </ErrorBoundary>
+          </section>
+        )}
       </main>
     </div>
   );

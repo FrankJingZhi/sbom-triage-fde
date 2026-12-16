@@ -20,20 +20,28 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
+from pathlib import Path
 from typing import Any
 
+from celery.exceptions import WorkerShutdown, WorkerTerminate
 from celery.utils.log import get_task_logger
 from app.access import AccessScope, resolve_access_scope
 from app.auth import CurrentUser
 from app.celery_app import celery_app
 from app.db.session import SessionLocal
 from app.schemas.triage import VulnTriageResult
-from app.services.batch_progress import write_progress
+from app.services.batch_progress import (
+    read_progress,
+    write_progress,
+    write_upload_progress,
+)
 from app.services.hitl import create_pending_approval, should_require_hitl
 from app.services.triage import fetch_vuln
+from app.services.sbom_parser import parse_trivy_report
 from app.services.triage_guardrail import run_guarded_triage
 
 logger = get_task_logger(__name__)
@@ -397,3 +405,238 @@ def triage_sbom_batch_task(
         task_id, succeeded, skipped, failed,
     )
     return summary
+
+
+# --- Day 17：批量 SBOM 上传任务（file_path 驱动，4 阶段实时进度） --------------
+#
+# 投递契约（POST /api/triage/upload）：Celery 参数仅 task_id / file_path /
+# tenant_id 三个小字段，严禁携带大 JSON 原文；role / triage_mode /
+# item_delay_ms 等小型调度配置由投递接口写入初始 Redis 进度 JSON
+# （extra 字段），Worker 启动时读取一次——身份事实源仍是验签 JWT。
+#
+# 阶段契约（sbom:batch:{task_id}:progress，TTL 86400，每次写入刷新）：
+#   parsing   percent 5 -> 15   解析 SBOM 依赖树与漏洞清单（utf-8 显式读取）
+#   denoising percent 15 -> 35  Day 3 确定性三分类去噪 + sbom_vulns 入库
+#   triaging  percent 35 -> 95  逐条 AI 研判（单条 try/except 异常隔离）
+#   completed percent 100       最终汇总；任何阶段失败 -> status=FAILED/stage=failed
+# 任务结束（无论成败）finally 清理临时上传文件。
+
+# 与 backend/db/init.sql 的 sbom_vulns DDL 严格一致（不新增任何列/表）
+_UPLOAD_INSERT_SQL = None  # 惰性构造（避免模块导入期依赖 sqlalchemy text 之外的副作用）
+_UPLOAD_DELETE_SCAN_SQL = None
+
+
+def _upload_sql():
+    global _UPLOAD_INSERT_SQL, _UPLOAD_DELETE_SCAN_SQL
+    if _UPLOAD_INSERT_SQL is None:
+        from sqlalchemy import text
+
+        _UPLOAD_DELETE_SCAN_SQL = text(
+            "DELETE FROM sbom_vulns WHERE scan_id = :scan_id"
+        )
+        _UPLOAD_INSERT_SQL = text(
+            """
+            INSERT INTO sbom_vulns
+                (scan_id, cve_id, pkg_name, installed_version, fixed_version,
+                 severity, pkg_path, dep_scope, raw_json, tenant_id, classification)
+            VALUES
+                (:scan_id, :cve_id, :pkg_name, :installed_version, :fixed_version,
+                 :severity, :pkg_path, :dep_scope, CAST(:raw_json AS jsonb),
+                 :tenant_id, 'public')
+            RETURNING id
+            """
+        )
+    return _UPLOAD_DELETE_SCAN_SQL, _UPLOAD_INSERT_SQL
+
+
+@celery_app.task(name="app.tasks.sbom_triage.triage_sbom_upload_task", bind=True)
+def triage_sbom_upload_task(
+    self,
+    task_id: str,
+    file_path: str,
+    tenant_id: str,
+) -> dict[str, Any]:
+    """Day 17 批量上传研判：parsing -> denoising -> triaging -> completed。
+
+    单条异常隔离红线与 Day 16 一致：每条独立 try/except + 独立 DB 会话，
+    失败计入 failed_count / errors，绝不中断整批。
+    """
+    celery_id = self.request.id or task_id
+    if celery_id != task_id:
+        # 进度键以投递接口生成的 task_id 为准（apply_async(task_id=...) 保证一致）
+        logger.warning("[UPLOAD] celery_id=%s != task_id=%s", celery_id, task_id)
+
+    initial = read_progress(task_id) or {}
+    filename = str(initial.get("filename") or Path(file_path).name)
+    role = str(initial.get("role") or "dev_team_a")  # 缺失时按最小权限兜底
+    mode = str(initial.get("triage_mode") or "real")
+    if mode not in ("real", "mock"):
+        mode = "real"
+    item_delay_ms = max(0, min(int(initial.get("item_delay_ms") or 0), MAX_ITEM_DELAY_MS))
+    scope = _rebuild_scope(tenant_id, role)
+
+    state = {
+        "total": 0, "processed": 0, "dev_only_skipped": 0,
+        "failed_count": 0, "errors": [], "percent": 0, "stage": "queued",
+    }
+
+    def _progress(status: str, stage: str, percent: int, **overrides) -> None:
+        state["percent"] = percent
+        state["stage"] = stage
+        try:
+            write_upload_progress(
+                task_id,
+                tenant_id=tenant_id,
+                filename=filename,
+                status=status,
+                stage=stage,
+                percent=percent,
+                total=state["total"],
+                processed=state["processed"],
+                dev_only_skipped=state["dev_only_skipped"],
+                failed_count=state["failed_count"],
+                errors=state["errors"],
+                **overrides,
+            )
+        except Exception:
+            logger.exception("[UPLOAD] 进度写入 Redis 失败 task_id=%s", task_id)
+
+    results: list[dict[str, Any]] = []
+    scan_id = f"upload-{task_id}"
+    try:
+        # --- 阶段 1：parsing（5 -> 15）------------------------------------
+        _progress("RUNNING", "parsing", 5)
+        logger.info(
+            "[UPLOAD] start task_id=%s tenant_id=%s role=%s mode=%s file=%s",
+            task_id, tenant_id, role, mode, file_path,
+        )
+        # parse_trivy_report 内部显式 encoding="utf-8" 读取 + 三分类去噪 + 去重
+        parsed = parse_trivy_report(file_path)
+        records = parsed.records
+        if len(records) > MAX_BATCH_ITEMS:
+            raise ValueError(
+                f"单批最多 {MAX_BATCH_ITEMS} 条漏洞，解析得到 {len(records)} 条"
+            )
+        state["total"] = len(records)
+        _progress("RUNNING", "parsing", 15)
+
+        # --- 阶段 2：denoising（15 -> 35）：确定性打标 + 真实字段入库 --------
+        _progress("RUNNING", "denoising", 15)
+        delete_sql, insert_sql = _upload_sql()
+        triage_items: list[dict[str, Any]] = []
+        # 单事务幂等入库：同 scan_id 先清理后插入（task_acks_late 重投递安全）
+        with SessionLocal() as session, session.begin():
+            session.execute(delete_sql, {"scan_id": scan_id})
+            for record in records:
+                row_id = session.execute(
+                    insert_sql,
+                    {
+                        "scan_id": scan_id,
+                        "cve_id": record.cve_id,
+                        "pkg_name": record.pkg_name,
+                        "installed_version": record.installed_version,
+                        "fixed_version": record.fixed_version,
+                        "severity": record.severity,
+                        "pkg_path": record.pkg_path,
+                        "dep_scope": record.dep_scope,
+                        "raw_json": json.dumps(record.raw_json, ensure_ascii=False),
+                        "tenant_id": tenant_id,
+                    },
+                ).scalar_one()
+                if record.dep_scope == "dev_only":
+                    state["dev_only_skipped"] += 1
+                else:
+                    triage_items.append(
+                        {
+                            "scan_id": scan_id,
+                            "vuln_id": row_id,
+                            "cve_id": record.cve_id,
+                            "pkg_name": record.pkg_name,
+                            "installed_version": record.installed_version,
+                            "fixed_version": record.fixed_version,
+                            "severity": record.severity,
+                            "dep_scope": record.dep_scope,
+                        }
+                    )
+        _progress("RUNNING", "denoising", 35)
+
+        # --- 阶段 3：triaging（35 -> 95）：逐条研判 + 单条异常隔离 -----------
+        _progress("RUNNING", "triaging", 35)
+        triage_total = len(triage_items)
+        for index, item in enumerate(triage_items):
+            try:
+                # 与 Day 16 一致：单条入参硬校验（畸形 CVE 等进隔离分支）
+                item = _validate_item(item)
+                if mode == "real":
+                    record_out = _real_triage_one(item, index, scope, task_id)
+                else:
+                    record_out = _mock_triage_one(item, index, item_delay_ms)
+            except (WorkerTerminate, WorkerShutdown):
+                # Ctrl+C 温关停：不是单条业务失败，向任务级分支冒泡，
+                # 保留临时文件 + 不 ack，由 broker 重投递后从头幂等重跑
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 单条隔离红线
+                logger.warning(
+                    "[UPLOAD] item failed task_id=%s index=%d error=%s",
+                    task_id, index, exc,
+                )
+                record_out = _failure_record(item, index, exc)
+            if record_out["status"] == "failed":
+                state["failed_count"] += 1
+                state["errors"].append(record_out)
+            results.append(record_out)
+            state["processed"] += 1
+            percent = 35 + int(60 * state["processed"] / max(triage_total, 1))
+            _progress("RUNNING", "triaging", min(percent, 95))
+
+        # --- 阶段 4：completed（100）---------------------------------------
+        _progress("COMPLETED", "completed", 100)
+        summary = {
+            "task_id": task_id,
+            "scan_id": scan_id,
+            "tenant_id": tenant_id,
+            "filename": filename,
+            "mode": mode,
+            "status": "COMPLETED",
+            "total": state["total"],
+            "processed": state["processed"],
+            "dev_only_skipped": state["dev_only_skipped"],
+            "failed_count": state["failed_count"],
+            "errors": state["errors"],
+            "results": results,
+        }
+        logger.info(
+            "[UPLOAD] done task_id=%s total=%d processed=%d dev_only_skipped=%d failed=%d",
+            task_id, state["total"], state["processed"],
+            state["dev_only_skipped"], state["failed_count"],
+        )
+        try:
+            Path(file_path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("[UPLOAD] 临时文件清理失败 path=%s", file_path)
+        return summary
+    except (WorkerTerminate, WorkerShutdown, KeyboardInterrupt, SystemExit):
+        # Worker 关停（Ctrl+C / 重启）不是业务失败：不写 FAILED、不删临时文件、
+        # 不 ack（task_acks_late），broker 会把任务重投递给新 Worker 从头重跑。
+        logger.warning(
+            "[UPLOAD] worker shutting down, task interrupted task_id=%s stage=%s "
+            "processed=%d —— 临时文件已保留，重启 Worker 后将自动重跑",
+            task_id, state["stage"], state["processed"],
+        )
+        _progress(
+            "QUEUED", "queued", 0,
+            stage_label="Worker 中断，任务已重新排队，等待 Worker 调度",
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001 —— 任务级失败：FAILED + 错误原因
+        message = f"{type(exc).__name__}: {exc}"[:500]
+        logger.exception("[UPLOAD] task failed task_id=%s", task_id)
+        state["errors"].append({"stage": "task", "error": message})
+        # 保留失败前进度百分比，避免前端进度条回跳 0
+        _progress("FAILED", "failed", state["percent"], stage_label="批量研判失败")
+        # 业务终态（成功/失败）才清理临时上传文件
+        try:
+            Path(file_path).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("[UPLOAD] 临时文件清理失败 path=%s", file_path)
+        raise

@@ -227,3 +227,67 @@ export interface RedactionAuditPayload {
   /** Day 13 兼容元信息（仅 type/placeholder，零原文） */
   records?: { type: string; placeholder: string }[];
 }
+
+/** ===== Day 17：批量 SBOM 上传与分阶段实时进度 =====
+ *  事实源对齐 backend/app/api/batch_triage.py（POST /api/triage/upload、
+ *  GET /api/triage/tasks/{task_id}）与 backend/app/services/batch_progress.py
+ *  的 write_upload_progress 字段契约（严禁臆造字段）。 */
+
+/** 上传任务对外状态（QUEUED/RUNNING/COMPLETED/FAILED；FAILURE 为 Celery 终态兜底） */
+export type UploadTaskStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'FAILURE' | 'PENDING';
+
+/** 4 阶段 + 排队/失败终态（对齐后端 UPLOAD_STAGE_LABELS） */
+export type UploadTaskStage =
+  | 'queued'
+  | 'parsing'
+  | 'denoising'
+  | 'triaging'
+  | 'completed'
+  | 'failed';
+
+/** Redis 进度 JSON（sbom:batch:{task_id}:progress，TTL 86400） */
+export interface UploadTaskProgress {
+  task_id: string;
+  tenant_id: string;
+  filename: string;
+  status: UploadTaskStatus;
+  stage: UploadTaskStage;
+  stage_label: string;
+  percent: number;
+  total: number;
+  processed: number;
+  dev_only_skipped: number;
+  failed_count: number;
+  errors: UploadTaskError[];
+  updated_at: string;
+}
+
+/** 单条异常隔离记录（对齐后端 _failure_record；任务级失败为 stage/error 结构） */
+export interface UploadTaskError {
+  index?: number;
+  cve_id?: string | null;
+  pkg_name?: string | null;
+  status?: string;
+  action?: string;
+  error: string;
+  stage?: string;
+}
+
+/** POST /api/triage/upload 202 响应体 */
+export interface UploadSubmitResponse {
+  task_id: string;
+  status: 'QUEUED';
+  stage: 'queued';
+  poll_url: string;
+}
+
+/** GET /api/triage/tasks/{task_id} 200 响应体（Day 16 合并结构 + Day 17 进度字段） */
+export interface UploadTaskStatusResponse {
+  task_id: string;
+  batch_id: string | null;
+  status: UploadTaskStatus;
+  celery_status: string;
+  progress: UploadTaskProgress | null;
+  result: Record<string, unknown> | null;
+  error: string | null;
+}

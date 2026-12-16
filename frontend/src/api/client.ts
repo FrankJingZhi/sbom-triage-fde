@@ -4,6 +4,8 @@ import type {
   HitlApproveResponse,
   TriageErrorKind,
   TriageStreamPayload,
+  UploadSubmitResponse,
+  UploadTaskStatusResponse,
   VulnListResponse,
 } from '../types/triage';
 import { authFetch, API_BASE_URL } from '../lib/auth';
@@ -180,4 +182,82 @@ export async function approveHitl(
     throw new Error('审批提交失败：' + detail);
   }
   return (await res.json()) as HitlApproveResponse;
+}
+
+/** ===== Day 17：批量 SBOM 上传 + 任务进度查询 =====
+ *  Authorization 头由 authFetch 统一附加（当前登录 JWT）；
+ *  401 触发全局登录门禁；其余错误转为带状态码的 Error 供面板内联展示。 */
+
+/** 带 HTTP 状态码的上传/轮询错误（面板据此区分 400/413/403/404 等边界） */
+export class UploadApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'UploadApiError';
+    this.status = status;
+  }
+}
+
+async function readErrorDetail(res: Response): Promise<string> {
+  let detail = 'HTTP ' + res.status;
+  try {
+    const body = (await res.json()) as { detail?: string };
+    if (body.detail) detail = body.detail;
+  } catch {
+    // 非 JSON 错误体，保留状态码描述
+  }
+  return detail;
+}
+
+/** POST /api/triage/upload（multipart/form-data，字段 file；不手动设 Content-Type，
+ *  由浏览器自动携带 boundary）。202 -> { task_id, status, stage, poll_url }。 */
+export async function uploadSbomFile(
+  file: File,
+  signal?: AbortSignal,
+): Promise<UploadSubmitResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  let res: Response;
+  try {
+    res = await authFetch(API_BASE_URL + '/api/triage/upload', {
+      method: 'POST',
+      body: form,
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error(
+      '网络请求失败，无法连接后端：' + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  return (await res.json()) as UploadSubmitResponse;
+}
+
+/** GET /api/triage/tasks/{task_id}：轮询进度（600ms 递归 setTimeout 由面板驱动）。
+ *  403（越权）/ 404（不存在或已过期）转 UploadApiError，面板停止轮询并提示。 */
+export async function fetchUploadTaskStatus(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<UploadTaskStatusResponse> {
+  let res: Response;
+  try {
+    res = await authFetch(
+      API_BASE_URL + '/api/triage/tasks/' + encodeURIComponent(taskId),
+      { signal },
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error(
+      '网络请求失败（可能处于离线状态）：' +
+        (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  return (await res.json()) as UploadTaskStatusResponse;
 }

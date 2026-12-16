@@ -10,7 +10,8 @@ status: PENDING / RUNNING / COMPLETED（任务级失败由 Celery FAILURE 表达
 stage:  denoising / triaging / persisting / done
 
 租户红线：进度 JSON 自带 tenant_id，查询接口据此校验归属，
-非本租户（非全局审计角色）一律 404，防跨租户偷看任务进度。
+非本租户（非全局审计角色）一律 403（Day 17 升级；sec_auditor 全局审计例外），
+防跨租户偷看任务进度。
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -122,3 +123,66 @@ def read_progress(task_id: str) -> dict[str, Any] | None:
     except (ValueError, TypeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+# --- Day 17：批量上传任务进度（与 Day 16 共用 Key 前缀，字段契约升级） ---------
+# Key 仍为 sbom:batch:{task_id}:progress；TTL 86400（每次写入刷新）。
+# 新增字段：filename / stage_label / percent / dev_only_skipped /
+#           failed_count / errors；updated_at 统一 ISO8601 UTC。
+UPLOAD_PROGRESS_TTL_SECONDS = 86400
+
+UPLOAD_STAGE_LABELS: dict[str, str] = {
+    "queued": "已接收文件，等待 Worker 调度",
+    "parsing": "正在解析 SBOM 依赖树与漏洞清单",
+    "denoising": "正在执行规则前置去噪与入库",
+    "triaging": "正在进行 AI 深度研判与版本校验",
+    "completed": "批量研判完成",
+    "failed": "批量研判失败",
+}
+
+
+def write_upload_progress(
+    task_id: str,
+    *,
+    tenant_id: str,
+    filename: str,
+    status: str,
+    stage: str,
+    percent: int,
+    total: int = 0,
+    processed: int = 0,
+    dev_only_skipped: int = 0,
+    failed_count: int = 0,
+    errors: list[dict[str, Any]] | None = None,
+    stage_label: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Day 17 上传任务进度写入（SETEX TTL 86400，每次刷新 updated_at/TTL）。
+
+    extra 仅用于投递接口在初始 QUEUED 进度中携带小型调度配置
+    （triage_mode / item_delay_ms），Worker 启动时读取一次；
+    严禁经此通道塞入大 JSON 原文（文件本体只走 file_path）。
+    """
+    payload: dict[str, Any] = {
+        "task_id": task_id,
+        "tenant_id": tenant_id,
+        "filename": filename,
+        "status": status,
+        "stage": stage,
+        "stage_label": stage_label or UPLOAD_STAGE_LABELS.get(stage, stage),
+        "percent": max(0, min(100, int(percent))),
+        "total": total,
+        "processed": processed,
+        "dev_only_skipped": dev_only_skipped,
+        "failed_count": failed_count,
+        "errors": errors or [],
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+    }
+    if extra:
+        payload.update(extra)
+    get_redis().setex(
+        progress_key(task_id),
+        UPLOAD_PROGRESS_TTL_SECONDS,
+        json.dumps(payload, ensure_ascii=False),
+    )
+    return payload
