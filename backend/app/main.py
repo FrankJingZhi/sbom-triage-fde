@@ -34,6 +34,7 @@ from app.api.compliance import router as compliance_router  # noqa: E402
 from app.api.documents import router as documents_router  # noqa: E402
 from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
+from app.api.tickets import router as tickets_router  # noqa: E402
 from app.api.triage import router as triage_router  # noqa: E402
 from app.api.vulns import router as vulns_router  # noqa: E402
 
@@ -60,6 +61,8 @@ app.include_router(documents_router)
 app.include_router(vulns_router)
 # Day 8：HITL 审批与查询
 app.include_router(hitl_router)
+# 闭环升级：正式工单结果页统一数据源
+app.include_router(tickets_router)
 # Day 12：按租户/密级入库合规文档（internal_0day 仅 sec_auditor 可上传）
 app.include_router(compliance_router)
 # Day 16：批量异步研判投递 + 任务进度查询（Celery + Redis）

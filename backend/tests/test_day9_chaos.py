@@ -13,7 +13,7 @@
   4. test_chaos_disabled_by_default
      开关关闭时携带 X-Chaos-Mode 也不注入，走正常主流程；
   5. test_zero_day_structured_stream_writes_no_tickets（需本机 PG，不可达自动跳过）
-     真实落库验证：降级结果经 SSE 正常下发，hitl_approvals / vuln_tickets 均 0 条。
+     真实落库验证：降级结果经 SSE 正常下发并进人工门禁（1 条 pending），vuln_tickets 0 条。
 
 运行方式（仓库根目录）：
     uv --project backend run pytest backend/tests/test_day9_chaos.py -v
@@ -369,7 +369,6 @@ def test_zero_day_structured_stream_writes_no_tickets(
 
     events = _parse_sse(body)
     names = [ev for ev, _ in events]
-    assert "hitl_pending" not in names
     by_name = dict(events)
     tr = by_name["triage_result"]
     assert tr["result"]["action"] == "manual_review"
@@ -377,17 +376,20 @@ def test_zero_day_structured_stream_writes_no_tickets(
     assert tr["degraded"] is True
     assert tr["guardrail"] == "retry_exhausted"
     assert tr["retry_count"] == 3
-    assert by_name["done"]["hitl_required"] is False
+    # 闭环契约：manual_review 降级统一进人工门禁（pending 挂起，绝不建单）
+    assert "hitl_pending" in names
+    assert by_name["done"]["hitl_required"] is True
+    assert by_name["hitl_pending"]["trigger_reason"] == "manual_review_requires_approval"
     assert names[-1] == "done"
     assert '"attempt": "1/3"' in caplog.text
     assert "GUARDRAIL_RETRY_EXHAUSTED" in caplog.text
 
-    # 数据库硬断言：hitl_approvals / vuln_tickets 均零新增
+    # 数据库硬断言：仅 1 条 pending 挂起，vuln_tickets 零写入（红线不变）
     approvals = db_conn.execute(
         "SELECT count(*) FROM hitl_approvals WHERE package_name = %s", (seeded.pkg,)
     ).fetchone()[0]
     tickets = db_conn.execute(
         "SELECT count(*) FROM vuln_tickets WHERE package_name = %s", (seeded.pkg,)
     ).fetchone()[0]
-    assert approvals == 0
+    assert approvals == 1
     assert tickets == 0

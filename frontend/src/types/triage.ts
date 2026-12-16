@@ -7,7 +7,21 @@
 
 export type DepScope = 'runtime_direct' | 'runtime_transitive' | 'dev_only';
 
-/** sbom_vulns 基础信息 + 后端构造的依赖传染路径 */
+/** 闭环：漏洞工作流状态（对齐 GET /api/vulns 的 workflow_status 计算字段，
+ *  优先级 ticketed > pending_approval > ignored_dev > untriaged） */
+export type WorkflowStatus = 'untriaged' | 'pending_approval' | 'ticketed' | 'ignored_dev';
+
+/** 闭环：漏洞列表处理状态筛选（对齐后端 workflow_filter=todo|done|all） */
+export type WorkflowFilter = 'all' | 'todo' | 'done';
+
+/** 闭环：正式工单审批来源（对齐 vuln_tickets.approval_source CHECK 枚举） */
+export type ApprovalSource = 'human_approved' | 'auto_approved';
+
+/** 闭环：人工审批可选的最终处置出口（对齐后端 APPROVAL_FINAL_ACTIONS；
+ *  manual_review 不是处置出口，mitigate 为无补丁时的补偿性缓解措施） */
+export type FinalAction = 'upgrade' | 'exempt_vex' | 'mitigate';
+
+/** sbom_vulns 基础信息 + 后端构造的依赖传染路径 + 闭环工作流计算字段 */
 export interface VulnItem {
   id: number;
   scan_id: string;
@@ -19,6 +33,14 @@ export interface VulnItem {
   pkg_path: string | null;
   dep_scope: DepScope | null;
   dependency_chain: string[];
+  /** 闭环：工作流状态（后端 LEFT JOIN 最新审批/工单计算） */
+  workflow_status: WorkflowStatus;
+  approval_id: string | null;
+  ticket_id: number | null;
+  ticket_action: FinalAction | null;
+  approval_source: ApprovalSource | null;
+  final_target_version: string | null;
+  final_note: string | null;
 }
 
 export interface ScopeCounts {
@@ -62,11 +84,26 @@ export interface TriageMeta {
   denoise_hint: string;
 }
 
-/** done 帧：收尾统计 */
+/** done 帧：收尾统计（闭环升级：结构化流附带双轨分流结论） */
 export interface TriageDone {
   citation_count: number;
   model: string;
   elapsed_ms: number;
+  hitl_required?: boolean;
+  approval_id?: string | null;
+  outcome?: 'pending_approval' | 'auto_ticketed';
+  ticket_id?: number;
+  approval_source?: ApprovalSource;
+}
+
+/** 闭环：auto_ticketed 帧（低危绿灯自动放行，正式工单已生效待执行） */
+export interface AutoTicketedFrame {
+  ticket_id: number;
+  approval_source: 'auto_approved';
+  cve_id: string;
+  package_name: string;
+  final_action: FinalAction;
+  final_target_version: string | null;
 }
 
 /** POST /api/v1/triage/stream 入参（vuln_id 与 cve_id 至少其一） */
@@ -107,7 +144,7 @@ export interface StructuredTriageResult {
 /** triage_result 帧（Day 9 新增 degraded 标识；guardrail 对齐后端护栏名） */
 export interface TriageResultFrame {
   result: StructuredTriageResult;
-  guardrail: 'low_similarity' | 'retry_exhausted' | null;
+  guardrail: 'low_similarity' | 'retry_exhausted' | 'prompt_injection' | null;
   llm_called: boolean;
   max_similarity: number;
   retry_count: number;
@@ -125,6 +162,8 @@ export interface HitlVulnMeta {
   severity: string | null;
   dep_scope: DepScope | null;
   pkg_path: string | null;
+  tenant_id?: string | null;
+  classification?: string | null;
 }
 
 /** hitl_pending 帧完整提案（对齐后端 proposal_json，Day 10 审批卡片预填数据源） */
@@ -132,7 +171,7 @@ export interface HitlProposal {
   triage_result: StructuredTriageResult;
   vuln_meta: HitlVulnMeta;
   citations: Citation[];
-  guardrail: 'low_similarity' | 'retry_exhausted' | null;
+  guardrail: 'low_similarity' | 'retry_exhausted' | 'prompt_injection' | null;
   max_similarity: number;
   llm_called: boolean;
   retry_count: number;
@@ -153,14 +192,19 @@ export interface HitlPendingFrame {
 
 export type HitlDecision = 'approved' | 'rejected';
 
-/** 审批请求体（对齐后端 HitlApproveRequest；覆写值优先落库） */
+/** 审批请求体（对齐后端 HitlApproveRequest；覆写值优先落库）。
+ *  闭环升级：override_action 仅允许三条正式处置出口（FinalAction）；
+ *  final_action / final_target_version / final_rationale 为等价字面别名入参。 */
 export interface HitlApprovePayload {
   approval_id: string;
   decision: HitlDecision;
   reviewer?: string;
-  override_action?: TriageAction;
+  override_action?: FinalAction;
   override_fixed_version?: string;
   review_comment?: string;
+  final_action?: FinalAction;
+  final_target_version?: string;
+  final_rationale?: string;
 }
 
 /** vuln_tickets 工单（对齐 backend/db/init.sql 与 approve 返回的 ticket 字段） */
@@ -169,13 +213,73 @@ export interface HitlTicket {
   approval_id: string;
   cve_id: string;
   package_name: string;
-  final_action: TriageAction;
+  final_action: FinalAction;
   final_fixed_version: string | null;
   vex_justification: string | null;
+  final_rationale: string | null;
   reviewer: string;
   review_comment: string | null;
   ticket_status: string;
+  approval_source: ApprovalSource;
   created_at: string;
+}
+
+/** ===== 闭环：待人工审批中心（GET /api/hitl/approvals） ===== */
+
+export type HitlApprovalStatus = 'pending' | 'approved' | 'rejected';
+export type HitlApprovalStatusFilter = HitlApprovalStatus | 'all';
+
+/** hitl_approvals 单条记录（对齐后端 list_approvals 返回字段） */
+export interface HitlApprovalItem {
+  id: string;
+  cve_id: string;
+  package_name: string;
+  severity: string | null;
+  proposed_action: TriageAction;
+  proposed_fixed_version: string | null;
+  trigger_reason: string;
+  proposal_json: HitlProposal;
+  status: HitlApprovalStatus;
+  reviewer: string | null;
+  review_comment: string | null;
+  created_at: string;
+  updated_at: string;
+  tenant_id: string;
+  classification: string;
+  vuln_id: number | null;
+}
+
+export interface HitlApprovalsResponse {
+  items: HitlApprovalItem[];
+  total: number;
+}
+
+/** ===== 闭环：正式工单结果看板（GET /api/tickets） ===== */
+
+/** 扁平工单字段（对齐后端 list_formal_tickets 统一数据源契约） */
+export interface FormalTicket {
+  id: number;
+  tenant_id: string;
+  cve_id: string;
+  pkg_name: string;
+  installed_version: string | null;
+  action: FinalAction;
+  target_version: string | null;
+  rationale: string | null;
+  approval_source: ApprovalSource;
+  approved_by: string;
+  created_at: string;
+}
+
+export interface TicketListResponse {
+  items: FormalTicket[];
+  total: number;
+}
+
+/** 正式工单筛选参数（action / approval_source，缺省=全部） */
+export interface TicketFilters {
+  action?: FinalAction;
+  approval_source?: ApprovalSource;
 }
 
 /** POST /api/hitl/approve 200 返回体 */

@@ -90,31 +90,47 @@ CREATE TABLE IF NOT EXISTS pkg_registry_index (
 CREATE INDEX IF NOT EXISTS idx_pkg_registry_lookup
     ON pkg_registry_index (ecosystem, pkg_name);
 
--- Day 8：HITL 待审批挂起表（高危升级 / VEX 豁免必须先人工审批）
+-- Day 8：HITL 待审批挂起表（高危升级 / VEX 豁免 / manual_review 降级必须先人工审批）
 -- id 为应用层生成的 UUID 文本，接口直接返回清晰字符串 approval_id
+-- 闭环升级：proposed_action 允许 manual_review；tenant_id/classification/vuln_id
+-- 支持租户硬过滤与漏洞回链；同一 (tenant_id, cve_id, package_name) 仅一条 pending
+-- 由 triage_dispatcher 先查后插幂等保证（不建全局唯一索引，兼容历史/外部数据）。
 CREATE TABLE IF NOT EXISTS hitl_approvals (
     id                     TEXT PRIMARY KEY,
     cve_id                 TEXT NOT NULL,
     package_name           TEXT NOT NULL,
     severity               TEXT,                  -- CRITICAL / HIGH / MEDIUM / LOW
-    proposed_action        TEXT NOT NULL,         -- 对齐 VulnTriageResult.action 枚举
+    proposed_action        TEXT NOT NULL,         -- upgrade / exempt_vex / manual_review
     proposed_fixed_version TEXT,
-    trigger_reason         TEXT NOT NULL,         -- vex_exemption_requires_approval / high_risk_upgrade_requires_approval
+    trigger_reason         TEXT NOT NULL,         -- vex_exemption_requires_approval / high_risk_upgrade_requires_approval / manual_review_requires_approval / low_confidence_requires_approval / unverified_version_requires_approval
     proposal_json          JSONB NOT NULL,        -- 完整 VulnTriageResult + 漏洞元信息 + 溯源引用
     status                 TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'approved', 'rejected')),
     reviewer               TEXT,
     review_comment         TEXT,
+    -- 闭环升级：租户/密级隔离列（入库时取自漏洞行；历史数据经迁移回填）
+    tenant_id              VARCHAR(64) NOT NULL DEFAULT 'shared',
+    classification         VARCHAR(32) NOT NULL DEFAULT 'public',
+    -- 闭环升级：可空外键回链 sbom_vulns（漏洞清理时置空，不阻塞删除）
+    vuln_id                INT REFERENCES sbom_vulns(id) ON DELETE SET NULL,
     created_at             TIMESTAMPTZ DEFAULT NOW(),
-    updated_at             TIMESTAMPTZ DEFAULT NOW()
+    updated_at             TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT chk_hitl_approvals_action
+        CHECK (proposed_action IN ('upgrade', 'exempt_vex', 'manual_review'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_hitl_approvals_status ON hitl_approvals (status);
+CREATE INDEX IF NOT EXISTS idx_hitl_approvals_vuln_id ON hitl_approvals (vuln_id);
+CREATE INDEX IF NOT EXISTS idx_hitl_approvals_tenant_status ON hitl_approvals (tenant_id, status);
 
--- Day 8：正式生效工单表（仅审批通过后写入；approval_id UNIQUE 数据库层兜底防重复建单）
+-- Day 8：正式生效工单表（审批通过 或 自动绿灯 才写入）
+-- 人工工单：approval_id UNIQUE 数据库层兜底防重复建单（Day 8 契约不变）；
+-- 自动工单：approval_id 为 NULL、approval_source='auto_approved'，
+-- 防重由 triage_dispatcher 按 vuln_id /（tenant_id, cve_id, package_name）
+-- 先查后插幂等保证（同一漏洞可出现在多个扫描批次，不做全局唯一约束）。
 CREATE TABLE IF NOT EXISTS vuln_tickets (
     id                  SERIAL PRIMARY KEY,
-    approval_id         TEXT NOT NULL UNIQUE REFERENCES hitl_approvals(id),
+    approval_id         TEXT UNIQUE REFERENCES hitl_approvals(id),
     cve_id              TEXT NOT NULL,
     package_name        TEXT NOT NULL,
     final_action        TEXT NOT NULL,
@@ -123,7 +139,22 @@ CREATE TABLE IF NOT EXISTS vuln_tickets (
     reviewer            TEXT NOT NULL,
     review_comment      TEXT,
     ticket_status       TEXT NOT NULL DEFAULT 'open',
-    created_at          TIMESTAMPTZ DEFAULT NOW()
+    -- 闭环升级：审批来源（人工审批 / 自动绿灯）
+    approval_source     VARCHAR(32) NOT NULL DEFAULT 'human_approved',
+    -- 闭环升级：最终处置说明（exempt_vex 的 VEX 理由 / mitigate 的补偿性缓解措施）
+    final_rationale     TEXT,
+    -- 闭环升级：租户/密级隔离列 + 可空外键回链 sbom_vulns
+    tenant_id           VARCHAR(64) NOT NULL DEFAULT 'shared',
+    classification      VARCHAR(32) NOT NULL DEFAULT 'public',
+    vuln_id             INT REFERENCES sbom_vulns(id) ON DELETE SET NULL,
+    created_at          TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT chk_vuln_tickets_approval_source
+        CHECK (approval_source IN ('human_approved', 'auto_approved')),
+    CONSTRAINT chk_vuln_tickets_action
+        CHECK (final_action IN ('upgrade', 'exempt_vex', 'mitigate'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_vuln_tickets_cve_id ON vuln_tickets (cve_id);
+CREATE INDEX IF NOT EXISTS idx_vuln_tickets_tenant_created ON vuln_tickets (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vuln_tickets_action ON vuln_tickets (final_action);
+CREATE INDEX IF NOT EXISTS idx_vuln_tickets_approval_source ON vuln_tickets (approval_source);

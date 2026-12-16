@@ -1,14 +1,42 @@
 import { useEffect, useState } from 'react';
 import { fetchVulns } from '../api/client';
-import type { DepScope, VulnItem, VulnListResponse } from '../types/triage';
+import type {
+  DepScope,
+  VulnItem,
+  VulnListResponse,
+  WorkflowFilter,
+  WorkflowStatus,
+} from '../types/triage';
 
 interface VulnPanelProps {
   selectedId: number | null;
   onSelect: (vuln: VulnItem) => void;
   onTriage: (vuln: VulnItem) => void;
+  /** 闭环：父级刷新信号（批量研判完成 / 人工审批成功后自增，触发列表重拉） */
+  refreshNonce?: number;
 }
 
 type ScopeTab = 'all' | DepScope;
+
+/** 闭环：workflow_status 状态徽章（颜色语义与顶部 Tab / 决策卡片一致） */
+const WORKFLOW_META: Record<WorkflowStatus, { label: string; cls: string }> = {
+  untriaged: { label: '待研判', cls: 'border-slate-300 bg-slate-100 text-slate-600' },
+  pending_approval: { label: '待人工审批', cls: 'border-amber-300 bg-amber-50 text-amber-700' },
+  ticketed: { label: '已建工单', cls: 'border-emerald-300 bg-emerald-50 text-emerald-700' },
+  ignored_dev: { label: '开发期已去噪', cls: 'border-slate-200 bg-slate-50 text-slate-400' },
+};
+
+/** 已建工单徽章细分：自动放行 / 人工审批（approval_source） */
+function ticketedLabel(vuln: VulnItem): string {
+  if (vuln.workflow_status !== 'ticketed') return WORKFLOW_META[vuln.workflow_status].label;
+  return vuln.approval_source === 'auto_approved' ? '已建工单（自动）' : '已建工单（人工）';
+}
+
+const WORKFLOW_TABS: { key: WorkflowFilter; label: string }[] = [
+  { key: 'todo', label: '待处理' },
+  { key: 'done', label: '已处理' },
+  { key: 'all', label: '全部' },
+];
 
 const SCOPE_META: Record<DepScope, { label: string; short: string; dot: string; badge: string; node: string }> = {
   runtime_direct: {
@@ -79,9 +107,11 @@ function ChainView({ vuln }: { vuln: VulnItem }) {
   );
 }
 
-/** 中栏：SBOM 漏洞列表 + 去噪统计 + 依赖传染路径 */
-export default function VulnPanel({ selectedId, onSelect, onTriage }: VulnPanelProps) {
+/** 中栏：SBOM 漏洞列表 + 去噪统计 + 依赖传染路径 + 闭环工作流状态分流 */
+export default function VulnPanel({ selectedId, onSelect, onTriage, refreshNonce = 0 }: VulnPanelProps) {
   const [tab, setTab] = useState<ScopeTab>('all');
+  // 闭环：处理状态筛选，默认「待处理」（workflow_filter=todo）
+  const [workflowTab, setWorkflowTab] = useState<WorkflowFilter>('todo');
   const [data, setData] = useState<VulnListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -90,7 +120,7 @@ export default function VulnPanel({ selectedId, onSelect, onTriage }: VulnPanelP
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetchVulns(tab === 'all' ? undefined : tab)
+    fetchVulns(tab === 'all' ? undefined : tab, workflowTab)
       .then((res) => {
         if (!cancelled) setData(res);
       })
@@ -103,7 +133,7 @@ export default function VulnPanel({ selectedId, onSelect, onTriage }: VulnPanelP
     return () => {
       cancelled = true;
     };
-  }, [tab]);
+  }, [tab, workflowTab, refreshNonce]);
 
   const selected = data?.items.find((v) => v.id === selectedId) ?? null;
   const counts = data?.scope_counts;
@@ -134,21 +164,47 @@ export default function VulnPanel({ selectedId, onSelect, onTriage }: VulnPanelP
             </div>
           ))}
         </div>
-        <div className="mt-2 flex gap-1">
-          {tabs.map((t) => (
-            <button
-              key={t.key}
-              className={
-                'rounded-full px-2.5 py-0.5 text-[11px] ' +
-                (tab === t.key
-                  ? 'bg-slate-800 text-white'
-                  : 'bg-slate-100 text-slate-500 hover:bg-slate-200')
-              }
-              onClick={() => setTab(t.key)}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="flex gap-1">
+            {tabs.map((t) => (
+              <button
+                key={t.key}
+                className={
+                  'rounded-full px-2.5 py-0.5 text-[11px] ' +
+                  (tab === t.key
+                    ? 'bg-slate-800 text-white'
+                    : 'bg-slate-100 text-slate-500 hover:bg-slate-200')
+                }
+                onClick={() => setTab(t.key)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          {/* 闭环：处理状态筛选（对接后端 workflow_filter=todo|done|all） */}
+          <div className="flex items-center gap-1 border-l border-slate-200 pl-3">
+            {WORKFLOW_TABS.map((t) => (
+              <button
+                key={t.key}
+                className={
+                  'rounded-full px-2.5 py-0.5 text-[11px] ' +
+                  (workflowTab === t.key
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-indigo-50 text-indigo-500 hover:bg-indigo-100')
+                }
+                title={
+                  t.key === 'todo'
+                    ? '待研判 + 待人工审批（workflow_filter=todo）'
+                    : t.key === 'done'
+                      ? '已建工单 + 开发期已去噪（workflow_filter=done）'
+                      : '全部漏洞（workflow_filter=all）'
+                }
+                onClick={() => setWorkflowTab(t.key)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -178,6 +234,21 @@ export default function VulnPanel({ selectedId, onSelect, onTriage }: VulnPanelP
                 <span className="truncate font-mono text-xs font-semibold text-slate-800">
                   {vuln.cve_id}
                 </span>
+                {/* 闭环：workflow_status 状态徽章 */}
+                <span
+                  className={
+                    'shrink-0 rounded border px-1.5 py-px text-[10px] font-semibold ' +
+                    WORKFLOW_META[vuln.workflow_status].cls
+                  }
+                  title={
+                    vuln.workflow_status === 'ticketed' && vuln.ticket_id !== null
+                      ? '正式工单 #' + vuln.ticket_id +
+                        (vuln.final_target_version ? ' · 目标版本 ' + vuln.final_target_version : '')
+                      : WORKFLOW_META[vuln.workflow_status].label
+                  }
+                >
+                  {ticketedLabel(vuln)}
+                </span>
                 <span
                   className={'ml-auto shrink-0 rounded px-1.5 py-px text-[10px] font-bold ' + severityBadge(vuln.severity)}
                 >
@@ -188,8 +259,12 @@ export default function VulnPanel({ selectedId, onSelect, onTriage }: VulnPanelP
                 <span className="truncate font-mono">
                   {vuln.pkg_name}@{vuln.installed_version}
                 </span>
-                <span className="ml-auto shrink-0 text-slate-400">
-                  {vuln.fixed_version ? '修复 ' + vuln.fixed_version : '暂无修复'}
+                {/* 闭环：明确标注为扫描器原始参考数据（非 AI 研判结论） */}
+                <span
+                  className="ml-auto shrink-0 text-slate-400"
+                  title="扫描器原始数据（仅供参考）；最终处置以 AI 研判 + 人工审批生成的正式工单为准"
+                >
+                  {vuln.fixed_version ? '参考修复 ' + vuln.fixed_version : '扫描无补丁'}
                 </span>
               </div>
             </button>

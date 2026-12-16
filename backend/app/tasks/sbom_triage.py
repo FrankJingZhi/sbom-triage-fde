@@ -6,8 +6,10 @@
     绝不使用 GLOBAL_AUDIT_SCOPE，绝不信任客户端字段）；
   - real 模式复用 Day 6/7 链路：fetch_vuln（租户/密级硬过滤定位）->
     run_guarded_triage（低相似度短路 + pkg_registry_index 离线版本硬校验
-    + Day 13 脱敏）-> Day 8 HITL 仅写 hitl_approvals(pending)，绝不写
-    vuln_tickets；dev_only 依赖走规则去噪跳过 LLM（与 sbom_vulns.dep_scope 对齐）；
+    + Day 13 脱敏）-> 统一双轨分流器 triage_dispatcher：人工门禁仅写
+    hitl_approvals(pending)（绝不写 vuln_tickets），自动绿灯幂等写
+    vuln_tickets(auto_approved)；dev_only 依赖走规则去噪跳过 LLM
+    （与 sbom_vulns.dep_scope 对齐，不进任何审批/工单表）；
   - mock 模式不消耗 LLM Token：按 item_delay_ms 模拟耗时，保留 dev_only
     去噪与单条异常隔离分支；
   - 单条异常隔离：每条漏洞独立 try/except + 独立 DB 会话，失败记入
@@ -15,7 +17,9 @@
   - 每处理完 1 条实时更新 Redis 进度（sbom:batch:{task_id}:progress，TTL 3600）。
 
 表/字段唯一事实源：backend/db/init.sql（本模块不新增任何列/表；
-研判结果本体经 Celery result backend + Redis 交付，落库仅 HITL pending）。
+研判结果本体经 Celery result backend + Redis 交付，落库经统一分流器：
+HITL pending 或 auto_approved 工单；Redis 进度额外统计
+auto_ticketed_count / pending_approval_count）。
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from app.services.batch_progress import (
     write_upload_progress,
 )
 from app.services.hitl import create_pending_approval, should_require_hitl
+from app.services.triage_dispatcher import dispatch_triage_outcome
 from app.services.triage import fetch_vuln
 from app.services.sbom_parser import parse_trivy_report
 from app.services.triage_guardrail import run_guarded_triage
@@ -59,6 +64,7 @@ _DEV_ONLY_RATIONALE = (
 _VULN_META_KEYS = (
     "id", "scan_id", "cve_id", "pkg_name", "installed_version",
     "fixed_version", "severity", "dep_scope", "pkg_path",
+    "tenant_id", "classification",
 )
 
 MAX_BATCH_ITEMS = 500
@@ -71,6 +77,7 @@ def _now_progress_writer(task_id: str, batch_id: str, tenant_id: str):
     def _write(
         *, status: str, stage: str, total: int, processed: int,
         succeeded: int, skipped: int, failed: int,
+        auto_ticketed: int = 0, pending_approval: int = 0,
     ) -> None:
         try:
             write_progress(
@@ -84,6 +91,8 @@ def _now_progress_writer(task_id: str, batch_id: str, tenant_id: str):
                 succeeded=succeeded,
                 skipped_dev_only=skipped,
                 failed=failed,
+                auto_ticketed_count=auto_ticketed,
+                pending_approval_count=pending_approval,
             )
         except Exception:
             # Redis 抖动不允许炸掉整批任务：记日志后继续研判
@@ -226,35 +235,41 @@ def _real_triage_one(
             "hitl_required": False,
             "approval_id": None,
         }
-        # Day 8 确定性 HITL：命中仅写 hitl_approvals(pending)，绝不写 vuln_tickets
-        trigger_reason = should_require_hitl(result, vuln)
-        if trigger_reason is not None:
-            proposal = {
-                "triage_result": result.model_dump(),
-                "vuln_meta": {key: vuln.get(key) for key in _VULN_META_KEYS},
-                "citations": [
-                    {k: v for k, v in c.items() if k != "content_md"}
-                    for c in outcome.citations
-                ],
-                "guardrail": outcome.guardrail,
-                "max_similarity": round(outcome.max_similarity, 6),
-                "llm_called": outcome.llm_called,
-                "retry_count": outcome.retry_count,
-                "degraded": outcome.degraded,
-                "source": "celery_batch",
-                "batch_task_id": task_id,
-            }
-            approval_id = create_pending_approval(
-                session,
-                triage_result=result,
-                vuln_meta=vuln,
-                trigger_reason=trigger_reason,
-                proposal=proposal,
-            )
-            session.commit()
+        # 统一双轨分流（与单条 SSE 同一入口）：人工门禁仅写
+        # hitl_approvals(pending)（绝不写 vuln_tickets）；自动绿灯幂等写
+        # vuln_tickets(auto_approved, open)。每条研判完成即分流落库。
+        proposal = {
+            "triage_result": result.model_dump(),
+            "vuln_meta": {key: vuln.get(key) for key in _VULN_META_KEYS},
+            "citations": [
+                {k: v for k, v in c.items() if k != "content_md"}
+                for c in outcome.citations
+            ],
+            "guardrail": outcome.guardrail,
+            "max_similarity": round(outcome.max_similarity, 6),
+            "llm_called": outcome.llm_called,
+            "retry_count": outcome.retry_count,
+            "degraded": outcome.degraded,
+            "source": "celery_batch",
+            "batch_task_id": task_id,
+        }
+        dispatch = dispatch_triage_outcome(
+            session,
+            triage_result=result,
+            vuln_meta=vuln,
+            similarity_score=round(outcome.max_similarity, 6),
+            proposal=proposal,
+            scope=scope,
+        )
+        session.commit()
+        record["outcome"] = dispatch["outcome"]
+        if dispatch["outcome"] == "pending_approval":
             record["hitl_required"] = True
-            record["approval_id"] = approval_id
-            record["trigger_reason"] = trigger_reason
+            record["approval_id"] = dispatch["approval_id"]
+            record["trigger_reason"] = dispatch["trigger_reason"]
+        else:
+            record["ticket_id"] = dispatch["ticket_id"]
+            record["approval_source"] = dispatch["approval_source"]
         return record
 
 
@@ -322,6 +337,7 @@ def triage_sbom_batch_task(
 
     total = len(vuln_items)
     processed = succeeded = skipped = failed = 0
+    auto_ticketed = pending_approval = 0
     results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     _progress = _now_progress_writer(task_id, batch_id, tenant_id)
@@ -370,14 +386,19 @@ def triage_sbom_batch_task(
             errors.append(record)
         else:
             succeeded += 1
-            if record.get("hitl_required"):
+            if record.get("outcome") == "pending_approval":
+                pending_approval += 1
                 stage = "persisting"  # 本条含 hitl_approvals(pending) 落库动作
+            elif record.get("outcome") == "auto_ticketed":
+                auto_ticketed += 1
+                stage = "persisting"  # 本条含 vuln_tickets(auto_approved) 落库动作
         results.append(record)
         processed += 1
-        # 每处理完 1 条实时更新进度（含失败/跳过条目）
+        # 每处理完 1 条实时更新进度（含失败/跳过条目 + 双轨分流计数）
         _progress(
             status="RUNNING", stage=stage, total=total, processed=processed,
             succeeded=succeeded, skipped=skipped, failed=failed,
+            auto_ticketed=auto_ticketed, pending_approval=pending_approval,
         )
 
     summary = {
@@ -392,6 +413,8 @@ def triage_sbom_batch_task(
         "succeeded": succeeded,
         "skipped_dev_only": skipped,
         "failed": failed,
+        "auto_ticketed_count": auto_ticketed,
+        "pending_approval_count": pending_approval,
         "results": results,
         "errors": errors,
     }
@@ -399,6 +422,7 @@ def triage_sbom_batch_task(
     _progress(
         status="COMPLETED", stage="done", total=total, processed=processed,
         succeeded=succeeded, skipped=skipped, failed=failed,
+        auto_ticketed=auto_ticketed, pending_approval=pending_approval,
     )
     logger.info(
         "[BATCH] done task_id=%s succeeded=%d skipped_dev_only=%d failed=%d",
@@ -478,6 +502,7 @@ def triage_sbom_upload_task(
     state = {
         "total": 0, "processed": 0, "dev_only_skipped": 0,
         "failed_count": 0, "errors": [], "percent": 0, "stage": "queued",
+        "auto_ticketed_count": 0, "pending_approval_count": 0,
     }
 
     def _progress(status: str, stage: str, percent: int, **overrides) -> None:
@@ -496,6 +521,10 @@ def triage_sbom_upload_task(
                 dev_only_skipped=state["dev_only_skipped"],
                 failed_count=state["failed_count"],
                 errors=state["errors"],
+                extra={
+                    "auto_ticketed_count": state["auto_ticketed_count"],
+                    "pending_approval_count": state["pending_approval_count"],
+                },
                 **overrides,
             )
         except Exception:
@@ -584,6 +613,10 @@ def triage_sbom_upload_task(
             if record_out["status"] == "failed":
                 state["failed_count"] += 1
                 state["errors"].append(record_out)
+            elif record_out.get("outcome") == "auto_ticketed":
+                state["auto_ticketed_count"] += 1
+            elif record_out.get("outcome") == "pending_approval":
+                state["pending_approval_count"] += 1
             results.append(record_out)
             state["processed"] += 1
             percent = 35 + int(60 * state["processed"] / max(triage_total, 1))
@@ -602,6 +635,8 @@ def triage_sbom_upload_task(
             "processed": state["processed"],
             "dev_only_skipped": state["dev_only_skipped"],
             "failed_count": state["failed_count"],
+            "auto_ticketed_count": state["auto_ticketed_count"],
+            "pending_approval_count": state["pending_approval_count"],
             "errors": state["errors"],
             "results": results,
         }

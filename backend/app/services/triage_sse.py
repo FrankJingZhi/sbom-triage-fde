@@ -5,13 +5,17 @@
   - 本链路复用 run_guarded_triage（Day 7 低相似度短路 + 离线版本硬校验），
     帧顺序：meta -> citations -> triage_result -> (hitl_pending) -> done。
 
-HITL 红线：命中 should_require_hitl 时仅写 hitl_approvals(pending)，
-绝不写 vuln_tickets；推送 hitl_pending 后以 done(hitl_required=true) 优雅收尾。
+HITL 红线：统一双轨分流器（triage_dispatcher）判定进人工门禁时仅写
+hitl_approvals(pending)，绝不写 vuln_tickets；推送 hitl_pending 后以
+done(hitl_required=true) 优雅收尾。自动绿灯（LOW/MEDIUM upgrade + 离线
+版本校验通过 + 相似度 >= 0.72）幂等写 vuln_tickets(auto_approved)，
+推送 auto_ticketed 帧后以 done(outcome=auto_ticketed) 收尾。
 
 Day 9 扩展：
   - 0-day 无安全版本：run_guarded_triage 重试耗尽后确定性降级 manual_review
-    （degraded=true / retry_count=3），triage_result 帧带 degraded 标识，
-    manual_review 不命中 HITL，绝不写 vuln_tickets，流以 done 平滑收尾；
+    （degraded=true / retry_count=3），triage_result 帧带 degraded 标识；
+    Day 18 前置：manual_review 降级统一进人工门禁（hitl_approvals pending，
+    绝不写 vuln_tickets），流以 hitl_pending + done 平滑收尾；
   - chaos_mode（仅 ENABLE_FAULT_INJECTION=true 时由路由解析传入）：
     mid_stream_error 在 meta 帧后抛异常，由最外层兜底转标准 error 帧；
   - 最外层 try/except：记录完整后端日志，推送 event: error
@@ -34,6 +38,7 @@ from app.core.sanitizer import RequestSanitizer
 from app.db.session import SessionLocal
 from app.services.chaos import CHAOS_MID_STREAM_CODE, maybe_raise_mid_stream
 from app.services.hitl import create_pending_approval, should_require_hitl
+from app.services.triage_dispatcher import dispatch_triage_outcome
 from app.services.triage import (
     _DEFAULT_DENOISE_HINT,
     _DENOISE_HINTS,
@@ -50,6 +55,7 @@ logger = logging.getLogger(__name__)
 _VULN_META_KEYS = (
     "id", "scan_id", "cve_id", "pkg_name", "installed_version",
     "fixed_version", "severity", "dep_scope", "pkg_path",
+    "tenant_id", "classification",
 )
 
 
@@ -77,7 +83,11 @@ def _insert_pending_sync(
     trigger_reason: str,
     proposal: dict[str, Any],
 ) -> str:
-    """独立会话插入 pending 挂起记录并提交，返回 approval_id。"""
+    """独立会话插入 pending 挂起记录并提交，返回 approval_id。
+
+    Day 18 前置：主链路已切换到统一双轨分流器（_dispatch_sync）；
+    本函数保留为 Day 8 兼容入口（既有测试替身/离线脚本仍可直接调用）。
+    """
     with SessionLocal() as session:
         approval_id = create_pending_approval(
             session,
@@ -88,6 +98,32 @@ def _insert_pending_sync(
         )
         session.commit()
     return approval_id
+
+
+def _dispatch_sync(
+    triage_result: Any,
+    vuln_meta: dict[str, Any],
+    proposal: dict[str, Any],
+    similarity_score: float,
+    scope: AccessScope | None = None,
+) -> dict[str, Any]:
+    """独立会话执行统一双轨分流并提交（SSE 线程池调用）。
+
+    与批量 Celery 共用同一核心入口 dispatch_triage_outcome（消除双端分叉）；
+    pending_approval 绝不写 vuln_tickets，auto_ticketed 幂等写
+    vuln_tickets(auto_approved, open)。
+    """
+    with SessionLocal() as session:
+        outcome = dispatch_triage_outcome(
+            session,
+            triage_result=triage_result,
+            vuln_meta=vuln_meta,
+            similarity_score=similarity_score,
+            proposal=proposal,
+            scope=scope,
+        )
+        session.commit()
+    return outcome
 
 
 def _strip_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -211,40 +247,46 @@ async def _stream_structured_frames(
         },
     )
 
-    # 3. Day 8 确定性 HITL 触发判断（纯代码级，绝不依赖 LLM 自觉）
-    #    manual_review（含 0-day 安全降级）不命中任何触发条件，绝不建单/审批。
-    trigger_reason = should_require_hitl(result, vuln)
-    if trigger_reason is not None:
-        proposal = {
-            "triage_result": result.model_dump(),
-            "vuln_meta": {key: vuln.get(key) for key in _VULN_META_KEYS},
-            "citations": citations,
-            "guardrail": outcome.guardrail,
-            "max_similarity": round(outcome.max_similarity, 6),
-            "llm_called": outcome.llm_called,
-            "retry_count": outcome.retry_count,
-            "degraded": outcome.degraded,
-        }
-        try:
-            approval_id = await asyncio.to_thread(
-                _insert_pending_sync, result, vuln, trigger_reason, proposal
-            )
-        except Exception as exc:
-            logger.exception("HITL 挂起入库失败 cve_id=%s", vuln.get("cve_id"))
-            yield _sse_frame("error", {"message": f"HITL 挂起入库失败：{_safe_error_message(exc)}"})
-            yield _sse_frame(
-                "done",
-                {"citation_count": len(citations), "model": model, "hitl_required": False,
-                 "elapsed_ms": int((time.perf_counter() - started) * 1000)},
-            )
-            return
+    # 3. 统一双轨分流（纯代码级确定性规则，绝不依赖 LLM 自觉）：
+    #    人工门禁（exempt_vex / manual_review 降级 / 高危升级 / 低置信度 /
+    #    版本未校验）-> 幂等写 hitl_approvals(pending)，绝不写 vuln_tickets；
+    #    自动绿灯（LOW/MEDIUM upgrade + 版本校验通过 + 相似度 >= 0.72）
+    #    -> 幂等写 vuln_tickets(auto_approved)。
+    proposal = {
+        "triage_result": result.model_dump(),
+        "vuln_meta": {key: vuln.get(key) for key in _VULN_META_KEYS},
+        "citations": citations,
+        "guardrail": outcome.guardrail,
+        "max_similarity": round(outcome.max_similarity, 6),
+        "llm_called": outcome.llm_called,
+        "retry_count": outcome.retry_count,
+        "degraded": outcome.degraded,
+        "source": "sse_structured",
+    }
+    try:
+        dispatch = await asyncio.to_thread(
+            _dispatch_sync, result, vuln, proposal,
+            round(outcome.max_similarity, 6), scope,
+        )
+    except Exception as exc:
+        logger.exception("双轨分流入库失败 cve_id=%s", vuln.get("cve_id"))
+        yield _sse_frame("error", {"message": f"HITL 挂起入库失败：{_safe_error_message(exc)}"})
+        yield _sse_frame(
+            "done",
+            {"citation_count": len(citations), "model": model, "hitl_required": False,
+             "elapsed_ms": int((time.perf_counter() - started) * 1000)},
+        )
+        return
+
+    if dispatch["outcome"] == "pending_approval":
+        approval_id = dispatch["approval_id"]
         # 仅写 hitl_approvals(pending)，绝不写 vuln_tickets
         yield _sse_frame(
             "hitl_pending",
             {
                 "approval_id": approval_id,
                 "status": "pending",
-                "trigger_reason": trigger_reason,
+                "trigger_reason": dispatch["trigger_reason"],
                 "cve_id": result.cve_id,
                 "package_name": result.pkg_name,
                 "proposal": proposal,
@@ -255,16 +297,30 @@ async def _stream_structured_frames(
             {
                 "citation_count": len(citations), "model": model,
                 "hitl_required": True, "approval_id": approval_id,
+                "outcome": "pending_approval",
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
             },
         )
         return
 
-    # 4. 未命中 HITL：正常收尾（不建单，低危自动处置不在 Day 8 范围）
+    # 4. 自动绿灯：推送 ticket_id 与 approval_source（正式工单已生效待执行）
+    yield _sse_frame(
+        "auto_ticketed",
+        {
+            "ticket_id": dispatch["ticket_id"],
+            "approval_source": dispatch["approval_source"],
+            "cve_id": result.cve_id,
+            "package_name": result.pkg_name,
+            "final_action": result.action,
+            "final_target_version": result.recommended_version,
+        },
+    )
     yield _sse_frame(
         "done",
         {
             "citation_count": len(citations), "model": model, "hitl_required": False,
+            "outcome": "auto_ticketed", "ticket_id": dispatch["ticket_id"],
+            "approval_source": dispatch["approval_source"],
             "elapsed_ms": int((time.perf_counter() - started) * 1000),
         },
     )

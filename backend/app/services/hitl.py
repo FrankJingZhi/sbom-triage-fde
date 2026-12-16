@@ -64,45 +64,111 @@ def should_require_hitl(
 # 可见性口径与漏洞列表一致（fail-closed）：同 scan 下当前用户可见的
 # 漏洞集合非空，且该 scan 下不存在任何越权漏洞（防止 shared/public 与
 # sec_audit/internal_0day 混批时经审批单侧漏越权提案内容）。
+# 闭环升级：新数据带 tenant_id/classification/vuln_id 列（分流器写入），
+# 直接按列硬过滤；历史数据（默认 shared/public 且无 vuln_id）继续走
+# Day 14 的 scan 级 EXISTS/NOT EXISTS 兜底（fail-closed 口径不变）。
 _APPROVAL_SCOPE_EXISTS = """
-      AND EXISTS (
-          SELECT 1 FROM sbom_vulns v
-          WHERE v.scan_id = proposal_json -> 'vuln_meta' ->> 'scan_id'
-            AND v.classification = ANY(:allowed_classifications)
-            AND (CAST(:allowed_tenants AS varchar[]) IS NULL
-                 OR v.tenant_id = ANY(:allowed_tenants))
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM sbom_vulns v
-          WHERE v.scan_id = proposal_json -> 'vuln_meta' ->> 'scan_id'
-            AND NOT (
-                v.classification = ANY(:allowed_classifications)
+      AND (
+          (vuln_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM sbom_vulns v
+              WHERE v.id = hitl_approvals.vuln_id
+                AND v.classification = ANY(:allowed_classifications)
                 AND (CAST(:allowed_tenants AS varchar[]) IS NULL
                      OR v.tenant_id = ANY(:allowed_tenants))
-            )
+          ))
+          OR (vuln_id IS NULL AND EXISTS (
+              SELECT 1 FROM sbom_vulns v
+              WHERE v.scan_id = proposal_json -> 'vuln_meta' ->> 'scan_id'
+                AND v.classification = ANY(:allowed_classifications)
+                AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                     OR v.tenant_id = ANY(:allowed_tenants))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM sbom_vulns v
+              WHERE v.scan_id = proposal_json -> 'vuln_meta' ->> 'scan_id'
+                AND NOT (
+                    v.classification = ANY(:allowed_classifications)
+                    AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                         OR v.tenant_id = ANY(:allowed_tenants))
+                )
+          ))
       )
 """
 
+# 闭环升级：自动工单 approval_id 为 NULL，改按 vuln_id / 自带隔离列硬过滤；
+# 人工工单（历史数据）保留 Day 14 scan 级兜底（fail-closed 口径不变）。
 _TICKET_SCOPE_EXISTS = """
-      AND EXISTS (
-          SELECT 1 FROM hitl_approvals a
-          JOIN sbom_vulns v
-            ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
-          WHERE a.id = vuln_tickets.approval_id
-            AND v.classification = ANY(:allowed_classifications)
-            AND (CAST(:allowed_tenants AS varchar[]) IS NULL
-                 OR v.tenant_id = ANY(:allowed_tenants))
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM hitl_approvals a
-          JOIN sbom_vulns v
-            ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
-          WHERE a.id = vuln_tickets.approval_id
-            AND NOT (
-                v.classification = ANY(:allowed_classifications)
+      AND (
+          (vuln_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM sbom_vulns v
+              WHERE v.id = vuln_tickets.vuln_id
+                AND v.classification = ANY(:allowed_classifications)
                 AND (CAST(:allowed_tenants AS varchar[]) IS NULL
                      OR v.tenant_id = ANY(:allowed_tenants))
-            )
+          ))
+          OR (vuln_id IS NULL AND approval_id IS NULL
+              AND classification = ANY(:allowed_classifications)
+              AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                   OR tenant_id = ANY(:allowed_tenants)))
+          OR (vuln_id IS NULL AND approval_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM hitl_approvals a
+              JOIN sbom_vulns v
+                ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
+              WHERE a.id = vuln_tickets.approval_id
+                AND v.classification = ANY(:allowed_classifications)
+                AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                     OR v.tenant_id = ANY(:allowed_tenants))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM hitl_approvals a
+              JOIN sbom_vulns v
+                ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
+              WHERE a.id = vuln_tickets.approval_id
+                AND NOT (
+                    v.classification = ANY(:allowed_classifications)
+                    AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                         OR v.tenant_id = ANY(:allowed_tenants))
+                )
+          ))
+      )
+"""
+
+
+# 正式工单扁平查询（FROM vuln_tickets t + LEFT JOIN）专用：列名显式限定 t，
+# 避免与 sbom_vulns v / hitl_approvals a 的同名列产生歧义。
+_TICKET_SCOPE_EXISTS_T = """
+      AND (
+          (t.vuln_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM sbom_vulns v
+              WHERE v.id = t.vuln_id
+                AND v.classification = ANY(:allowed_classifications)
+                AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                     OR v.tenant_id = ANY(:allowed_tenants))
+          ))
+          OR (t.vuln_id IS NULL AND t.approval_id IS NULL
+              AND t.classification = ANY(:allowed_classifications)
+              AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                   OR t.tenant_id = ANY(:allowed_tenants)))
+          OR (t.vuln_id IS NULL AND t.approval_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM hitl_approvals a
+              JOIN sbom_vulns v
+                ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
+              WHERE a.id = t.approval_id
+                AND v.classification = ANY(:allowed_classifications)
+                AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                     OR v.tenant_id = ANY(:allowed_tenants))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM hitl_approvals a
+              JOIN sbom_vulns v
+                ON v.scan_id = a.proposal_json -> 'vuln_meta' ->> 'scan_id'
+              WHERE a.id = t.approval_id
+                AND NOT (
+                    v.classification = ANY(:allowed_classifications)
+                    AND (CAST(:allowed_tenants AS varchar[]) IS NULL
+                         OR v.tenant_id = ANY(:allowed_tenants))
+                )
+          ))
       )
 """
 
@@ -131,10 +197,12 @@ INSERT_PENDING_SQL = text(
     """
     INSERT INTO hitl_approvals
         (id, cve_id, package_name, severity, proposed_action,
-         proposed_fixed_version, trigger_reason, proposal_json, status)
+         proposed_fixed_version, trigger_reason, proposal_json, status,
+         tenant_id, classification, vuln_id)
     VALUES
         (:id, :cve_id, :package_name, :severity, :proposed_action,
-         :proposed_fixed_version, :trigger_reason, CAST(:proposal_json AS jsonb), 'pending')
+         :proposed_fixed_version, :trigger_reason, CAST(:proposal_json AS jsonb), 'pending',
+         :tenant_id, :classification, :vuln_id)
     RETURNING id, created_at
     """
 )
@@ -143,7 +211,8 @@ SELECT_APPROVAL_FOR_UPDATE_SQL = text(
     """
     SELECT id, cve_id, package_name, severity, proposed_action,
            proposed_fixed_version, trigger_reason, proposal_json, status,
-           reviewer, review_comment, created_at, updated_at
+           reviewer, review_comment, created_at, updated_at,
+           tenant_id, classification, vuln_id
     FROM hitl_approvals
     WHERE id = :id
     FOR UPDATE
@@ -163,13 +232,16 @@ INSERT_TICKET_SQL = text(
     """
     INSERT INTO vuln_tickets
         (approval_id, cve_id, package_name, final_action, final_fixed_version,
-         vex_justification, reviewer, review_comment, ticket_status)
+         vex_justification, final_rationale, reviewer, review_comment,
+         ticket_status, approval_source, tenant_id, classification, vuln_id)
     VALUES
         (:approval_id, :cve_id, :package_name, :final_action, :final_fixed_version,
-         :vex_justification, :reviewer, :review_comment, 'open')
+         :vex_justification, :final_rationale, :reviewer, :review_comment,
+         'open', 'human_approved', :tenant_id, :classification, :vuln_id)
     RETURNING id, approval_id, cve_id, package_name, final_action,
-              final_fixed_version, vex_justification, reviewer, review_comment,
-              ticket_status, created_at
+              final_fixed_version, vex_justification, final_rationale,
+              reviewer, review_comment, ticket_status, approval_source,
+              created_at
     """
 )
 
@@ -177,7 +249,8 @@ LIST_APPROVALS_SQL = text(
     """
     SELECT id, cve_id, package_name, severity, proposed_action,
            proposed_fixed_version, trigger_reason, proposal_json, status,
-           reviewer, review_comment, created_at, updated_at
+           reviewer, review_comment, created_at, updated_at,
+           tenant_id, classification, vuln_id
     FROM hitl_approvals
     WHERE (CAST(:status AS text) IS NULL OR status = :status)
     ORDER BY created_at DESC, id
@@ -187,8 +260,9 @@ LIST_APPROVALS_SQL = text(
 LIST_TICKETS_SQL = text(
     """
     SELECT id, approval_id, cve_id, package_name, final_action,
-           final_fixed_version, vex_justification, reviewer, review_comment,
-           ticket_status, created_at
+           final_fixed_version, vex_justification, final_rationale,
+           reviewer, review_comment, ticket_status, approval_source,
+           tenant_id, classification, vuln_id, created_at
     FROM vuln_tickets
     ORDER BY id
     """
@@ -219,6 +293,9 @@ def create_pending_approval(
             "proposed_fixed_version": triage_result.recommended_version,
             "trigger_reason": trigger_reason,
             "proposal_json": json.dumps(proposal, ensure_ascii=False),
+            "tenant_id": str(vuln_meta.get("tenant_id") or "shared"),
+            "classification": str(vuln_meta.get("classification") or "public"),
+            "vuln_id": vuln_meta.get("id"),
         },
     )
     return approval_id
@@ -289,9 +366,21 @@ def approve(
             "ticket": None,
         }
 
-    # 通过：覆写值优先，回退到提案值
+    # 通过：覆写值优先，回退到提案值。
+    # 闭环升级：final_action 支持 upgrade / exempt_vex / mitigate 三条出口；
+    # manual_review 待审项必须由人工显式选定出口（不允许原样批准建单）。
     final_action = req.override_action or row["proposed_action"]
+    if final_action == "manual_review":
+        raise ApprovalError(
+            422,
+            "manual_review 待审项须人工选定处置出口：override_action 取 "
+            "upgrade / exempt_vex / mitigate 之一",
+        )
     final_fixed_version = req.override_fixed_version or row["proposed_fixed_version"]
+    if final_action == "upgrade" and not (final_fixed_version or "").strip():
+        raise ApprovalError(
+            422, "final_action=upgrade 时 final_target_version 必填（可人工背书版本号）"
+        )
     proposal = row["proposal_json"] or {}
     if isinstance(proposal, str):
         proposal = json.loads(proposal)
@@ -301,6 +390,15 @@ def approve(
     if final_action == "exempt_vex":
         human_reason = (req.review_comment or "").strip()
         vex_justification = human_reason or triage_result.get("rationale")
+    # 闭环升级：final_rationale 存放 VEX 豁免理由 / mitigate 补偿性缓解措施 /
+    # 人工审批备注（mitigate 必填：无官方补丁时须写明补偿性措施）
+    final_rationale = (req.review_comment or "").strip() or None
+    if final_action == "exempt_vex":
+        final_rationale = vex_justification
+    if final_action == "mitigate" and not final_rationale:
+        raise ApprovalError(
+            422, "final_action=mitigate 时须填写补偿性缓解措施（review_comment）"
+        )
     try:
         ticket = db.execute(
             INSERT_TICKET_SQL,
@@ -311,8 +409,12 @@ def approve(
                 "final_action": final_action,
                 "final_fixed_version": final_fixed_version,
                 "vex_justification": vex_justification,
+                "final_rationale": final_rationale,
                 "reviewer": req.reviewer,
                 "review_comment": req.review_comment,
+                "tenant_id": row["tenant_id"],
+                "classification": row["classification"],
+                "vuln_id": row["vuln_id"],
             },
         ).mappings().first()
     except IntegrityError as exc:
@@ -353,5 +455,53 @@ def list_tickets(
     rows = db.execute(
         text(_ticket_scope_sql(str(LIST_TICKETS_SQL.text), scope)),
         scope.sql_params(),
+    ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+# --- 闭环升级：正式工单结果页统一数据源（GET /api/tickets） -------------------
+# 扁平字段契约：id / tenant_id / cve_id / pkg_name / installed_version /
+# action / target_version / rationale / approval_source / approved_by / created_at
+# installed_version 经 vuln_id 回链 sbom_vulns（历史工单回退 proposal_json）。
+LIST_FORMAL_TICKETS_SQL = text(
+    """
+    SELECT t.id, t.tenant_id, t.cve_id,
+           t.package_name AS pkg_name,
+           COALESCE(v.installed_version,
+                   a.proposal_json -> 'vuln_meta' ->> 'installed_version') AS installed_version,
+           t.final_action AS action,
+           t.final_fixed_version AS target_version,
+           COALESCE(t.final_rationale, t.vex_justification, t.review_comment) AS rationale,
+           t.approval_source,
+           t.reviewer AS approved_by,
+           t.created_at
+    FROM vuln_tickets t
+    LEFT JOIN sbom_vulns v ON v.id = t.vuln_id
+    LEFT JOIN hitl_approvals a ON a.id = t.approval_id
+    WHERE (CAST(:action AS text) IS NULL OR t.final_action = :action)
+      AND (CAST(:approval_source AS text) IS NULL OR t.approval_source = :approval_source)
+    ORDER BY t.created_at DESC, t.id DESC
+    """
+)
+
+
+def list_formal_tickets(
+    db: Session,
+    scope: AccessScope | None = None,
+    action: str | None = None,
+    approval_source: str | None = None,
+) -> list[dict[str, Any]]:
+    """正式工单查询（created_at DESC；action / approval_source 可选筛选）。
+
+    租户/密级硬过滤与 Day 14 同口径（_TICKET_SCOPE_EXISTS，表别名 t 展开）。
+    """
+    scope = scope or GLOBAL_AUDIT_SCOPE
+    base = str(LIST_FORMAL_TICKETS_SQL.text)
+    sql = base if scope.is_global_auditor else base.replace(
+        "ORDER BY", _TICKET_SCOPE_EXISTS_T + "    ORDER BY", 1
+    )
+    rows = db.execute(
+        text(sql),
+        {"action": action, "approval_source": approval_source, **scope.sql_params()},
     ).mappings().all()
     return [dict(row) for row in rows]

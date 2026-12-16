@@ -1,8 +1,11 @@
-"""Day 8：HITL 审批与查询路由。
+"""Day 8：HITL 审批与查询路由（闭环升级）。
 
-POST /api/hitl/approve  —— 单事务审批（404/409 幂等硬约束）
-GET  /api/hitl/pending  —— 待审批列表（可按 status 筛选，all 返回全部）
-GET  /api/hitl/tickets  —— 已入库工单列表
+POST /api/hitl/approve   —— 单事务审批（404/409 幂等硬约束；覆写出口
+                            upgrade / exempt_vex / mitigate，manual_review
+                            待审项须人工选定出口；驳回绝不建单）
+GET  /api/hitl/approvals —— 待审批列表（?status=pending|approved|rejected|all）
+GET  /api/hitl/pending   —— Day 8 兼容别名（同数据源同口径）
+GET  /api/hitl/tickets   —— 已入库工单列表（Day 8 兼容）
 """
 
 from __future__ import annotations
@@ -56,6 +59,28 @@ def list_pending(
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     """列出 hitl_approvals（默认仅 pending，供验收与 Day 10 前端接入）。"""
+    log_auth_context(current_user, path=request.url.path)
+    if status not in _APPROVAL_STATUSES:
+        raise HTTPException(
+            status_code=422, detail=f"status 仅支持 {'/'.join(_APPROVAL_STATUSES)}"
+        )
+    items = hitl_service.list_approvals(
+        db, None if status == "all" else status, resolve_access_scope(current_user)
+    )
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/approvals")
+def list_approvals(
+    request: Request,
+    status: str = Query(default="pending", description="pending/approved/rejected/all"),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """闭环升级：待审批列表统一入口（与 /pending 同数据源同口径）。
+
+    默认仅 pending；JWT 鉴权 + 租户/密级硬过滤，sec_auditor 跨租户全量。
+    """
     log_auth_context(current_user, path=request.url.path)
     if status not in _APPROVAL_STATUSES:
         raise HTTPException(

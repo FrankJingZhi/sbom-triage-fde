@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { openTriageStream, TriageStreamError } from '../api/client'
+import DispositionDecisionCard from './DispositionDecisionCard'
 import HitlApprovalCard from './HitlApprovalCard'
 import RedactionAuditModal from './RedactionAuditModal'
 import type {
+  AutoTicketedFrame,
   Citation,
+  HitlApproveResponse,
   HitlPendingFrame,
   RedactionAuditPayload,
   SSEErrorFrame,
@@ -76,6 +79,10 @@ interface TriagePanelProps {
   onCitationClick: (citation: Citation) => void
   onManualSend: (vuln: VulnItem, question: string) => void
   onRerun: () => void
+  /** 闭环：审批成功 / 自动建单后通知父级刷新中栏列表与顶部 Tab 角标 */
+  onWorkflowChanged?: () => void
+  /** 闭环：绿灯横幅「前往正式工单结果」跳转 */
+  onOpenTickets?: () => void
 }
 
 /** 一键研判时回填到输入框的默认提示语，方便二次修改后追问 */
@@ -152,6 +159,8 @@ export default function TriagePanel({
   onCitationClick,
   onManualSend,
   onRerun,
+  onWorkflowChanged,
+  onOpenTickets,
 }: TriagePanelProps) {
   const [meta, setMeta] = useState<TriageMeta | null>(null)
   const [citations, setCitations] = useState<Citation[]>([])
@@ -159,14 +168,18 @@ export default function TriagePanel({
   const [streamError, setStreamError] = useState<StreamErrorCard | null>(null)
   const [structured, setStructured] = useState<TriageResultFrame | null>(null)
   const [hitlPending, setHitlPending] = useState<HitlPendingFrame | null>(null)
+  // 闭环：低危绿灯自动放行帧（auto_ticketed，正式工单已生效待执行）
+  const [autoTicketed, setAutoTicketed] = useState<AutoTicketedFrame | null>(null)
   const [done, setDone] = useState<TriageDone | null>(null)
   // Day 15：安全脱敏审计载荷——仅绑定当次研判的内存 State，
   // 绝不写入 localStorage / sessionStorage，绝不 console.log 打印明文
   const [redactionAudit, setRedactionAudit] = useState<RedactionAuditPayload | null>(null)
   const [auditOpen, setAuditOpen] = useState(false)
-  // Day 9：仅 DEV 可见的调试开关（故障注入 + 结构化流切换），默认不影响正常请求
+  // Day 9：仅 DEV 可见的调试开关（故障注入 + 流切换），默认不影响正常请求。
+  // 闭环：生产默认走结构化护栏流（triage_result / hitl_pending / auto_ticketed
+  // 双轨分流帧的唯一来源）；DEV 可切回 free-text 流对照调试。
   const [devChaos, setDevChaos] = useState<'' | 'http_500' | 'mid_stream_error'>('')
-  const [devEndpoint, setDevEndpoint] = useState<'stream' | 'structured-stream'>('stream')
+  const [devEndpoint, setDevEndpoint] = useState<'stream' | 'structured-stream'>('structured-stream')
   const [running, setRunning] = useState(false)
   // Day 10：手动停止生成的温和状态标识（绝不复用 Day 9 红色错误降级横幅）
   const [stopped, setStopped] = useState(false)
@@ -188,6 +201,7 @@ export default function TriagePanel({
     setStreamError(null)
     setStructured(null)
     setHitlPending(null)
+    setAutoTicketed(null)
     setDone(null)
     setRedactionAudit(null)
     setAuditOpen(false)
@@ -252,6 +266,13 @@ export default function TriagePanel({
             break
           case 'hitl_pending':
             setHitlPending(payload as HitlPendingFrame)
+            // 闭环：挂起落库即刷新中栏状态徽章与顶部待审角标
+            onWorkflowChanged?.()
+            break
+          case 'auto_ticketed':
+            // 闭环：护栏校验全部通过 -> 自动建单（auto_approved）
+            setAutoTicketed(payload as AutoTicketedFrame)
+            onWorkflowChanged?.()
             break
           case 'redaction_audit':
             // Day 15：与 sources 同级前置推送的精确位置映射审计帧
@@ -467,7 +488,9 @@ export default function TriagePanel({
                 <div className='text-[12px] font-bold text-amber-900'>
                   {structured.guardrail === 'retry_exhausted'
                     ? '0-day / 无可用安全版本 — 已安全降级为人工研判'
-                    : '无合规依据 — 已安全降级为人工研判'}
+                    : structured.guardrail === 'prompt_injection'
+                      ? '检测到注入攻击 — 已代码级拒答并转人工研判'
+                      : '无合规依据 — 已安全降级为人工研判'}
                 </div>
                 <p className='mt-1 text-[11px] leading-5 text-amber-800'>
                   {structured.result.rationale}
@@ -492,12 +515,50 @@ export default function TriagePanel({
               </div>
             )}
 
-            {hitlPending && (
+            {/* 闭环：manual_review 降级 + 后端已返回 approval_id ->
+                黄色降级提示框下方直接挂载可操作的「人工处置决策卡片」，就地闭环 */}
+            {hitlPending && structured?.result.action === 'manual_review' && (
+              <div className='mb-2'>
+                <DispositionDecisionCard
+                  key={hitlPending.approval_id}
+                  pending={hitlPending}
+                  onResolved={(_res: HitlApproveResponse) => onWorkflowChanged?.()}
+                />
+              </div>
+            )}
+            {/* 高危升级 / VEX 豁免挂起：沿用 Day 10 可编辑审批卡片 */}
+            {hitlPending && structured?.result.action !== 'manual_review' && (
               <div className='mb-2'>
                 <HitlApprovalCard
                   key={hitlPending.approval_id}
                   pending={hitlPending}
+                  onResolved={(_res: HitlApproveResponse) => onWorkflowChanged?.()}
                 />
+              </div>
+            )}
+            {/* 闭环：低危绿灯自动放行横幅 */}
+            {autoTicketed && (
+              <div
+                className='mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border-2 border-emerald-400 bg-emerald-50 px-3 py-2'
+                role='status'
+              >
+                <span className='text-[12px] font-bold text-emerald-800'>
+                  ✓ 护栏校验全部通过，已自动生成正式工单 #{autoTicketed.ticket_id}
+                </span>
+                <span className='text-[11px] text-emerald-700'>
+                  {autoTicketed.final_action === 'upgrade'
+                    ? '升级至 ' + (autoTicketed.final_target_version ?? '?')
+                    : autoTicketed.final_action}
+                  {' · 审批来源：护栏自动放行（auto_approved）'}
+                </span>
+                {onOpenTickets && (
+                  <button
+                    className='ml-auto rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100'
+                    onClick={onOpenTickets}
+                  >
+                    前往「正式工单结果」查看 →
+                  </button>
+                )}
               </div>
             )}
             {answer ? (
@@ -544,8 +605,8 @@ export default function TriagePanel({
               }
               title='切换研判接口：free-text 流 / 结构化护栏流（验证 0-day 降级卡片）'
             >
+              <option value='structured-stream'>结构化流（默认）</option>
               <option value='stream'>free-text 流</option>
-              <option value='structured-stream'>结构化流</option>
             </select>
             <select
               className='rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-[10px] text-slate-500'

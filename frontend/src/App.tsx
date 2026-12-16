@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import ApprovalCenterPanel from './components/ApprovalCenterPanel';
 import BatchUploadPanel from './components/BatchUploadPanel';
 import ErrorBoundary from './components/ErrorBoundary';
 import LoginModal from './components/LoginModal';
 import PdfPanel from './components/PdfPanel';
+import TicketsBoardPanel from './components/TicketsBoardPanel';
 import TriagePanel, { type TriageRequest } from './components/TriagePanel';
 import VulnPanel from './components/VulnPanel';
-import { API_BASE_URL } from './api/client';
+import { API_BASE_URL, fetchHitlApprovals, fetchTickets } from './api/client';
 import { logout, restoreSession, useAuth, type AuthSession } from './lib/auth';
 import { readStoredTaskId } from './lib/batchTask';
 import type { ActiveSource, Citation, VulnItem } from './types/triage';
+
+/** 闭环：顶部轻量视图切换（研判工作台 / 待人工审批 / 正式工单结果） */
+type WorkspaceView = 'workbench' | 'approvals' | 'tickets';
+
+const VIEW_TABS: { key: WorkspaceView; label: string }[] = [
+  { key: 'workbench', label: '研判工作台' },
+  { key: 'approvals', label: '待人工审批' },
+  { key: 'tickets', label: '正式工单结果' },
+];
 
 const ROLE_LABEL: Record<string, string> = {
   dev_team_a: '研发',
@@ -28,6 +39,31 @@ function Workspace({ session }: { session: AuthSession }) {
   // 避免「刷新后进度条消失」——任务仍在 Worker 执行，面板挂载即恢复轮询。
   const [batchOpen, setBatchOpen] = useState<boolean>(() => readStoredTaskId() !== null);
   const nonceRef = useRef(0);
+
+  // 闭环：当前视图 + 数据刷新信号（批量完成 / 审批成功 / SSE 落库后自增，
+  // 驱动中栏列表、待审中心、工单看板与顶部角标同步重拉）
+  const [view, setView] = useState<WorkspaceView>('workbench');
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const [pendingCount, setPendingCount] = useState<number | null>(null);
+  const [ticketCount, setTicketCount] = useState<number | null>(null);
+  const bumpRefresh = useCallback(() => setRefreshNonce((n) => n + 1), []);
+
+  // 顶部 Tab 角标：pending 待审数（琥珀）与已生效工单数（绿色），
+  // 随 refreshNonce 实时重拉；组件卸载 / 会话切换时中止在途请求。
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchHitlApprovals('pending', controller.signal)
+      .then((res) => setPendingCount(res.total))
+      .catch(() => {
+        /* 角标拉取失败静默降级为「–」，不打断主流程 */
+      });
+    fetchTickets(undefined, controller.signal)
+      .then((res) => setTicketCount(res.total))
+      .catch(() => {
+        /* 同上 */
+      });
+    return () => controller.abort();
+  }, [refreshNonce]);
 
   // Day 9：监听浏览器 online/offline，离线时顶部横幅提示（保留本地视图不清空）
   const [online, setOnline] = useState<boolean>(() =>
@@ -85,6 +121,33 @@ function Workspace({ session }: { session: AuthSession }) {
         <span className="text-[11px] text-slate-400">
           漏洞去噪 · 依赖传染路径 · SSE 流式研判 · PDF 溯源高亮
         </span>
+        {/* 闭环：轻量视图切换分段导航（待审琥珀角标 / 工单绿色角标实时计数） */}
+        <nav className="ml-3 flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+          {VIEW_TABS.map((t) => (
+            <button
+              key={t.key}
+              className={
+                'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ' +
+                (view === t.key
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-500 hover:text-slate-700')
+              }
+              onClick={() => setView(t.key)}
+            >
+              {t.label}
+              {t.key === 'approvals' && pendingCount !== null && pendingCount > 0 && (
+                <span className="rounded-full bg-amber-500 px-1.5 py-px text-[10px] font-bold tabular-nums text-white">
+                  {pendingCount}
+                </span>
+              )}
+              {t.key === 'tickets' && ticketCount !== null && ticketCount > 0 && (
+                <span className="rounded-full bg-emerald-500 px-1.5 py-px text-[10px] font-bold tabular-nums text-white">
+                  {ticketCount}
+                </span>
+              )}
+            </button>
+          ))}
+        </nav>
         <button
           className={
             'ml-auto rounded border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ' +
@@ -144,36 +207,57 @@ function Workspace({ session }: { session: AuthSession }) {
         </div>
       )}
       <main className="flex min-h-0 flex-1">
-        <section className="w-[38%] min-w-0 border-r border-slate-200">
-          <ErrorBoundary label="PDF 溯源面板">
-            <PdfPanel source={activeSource} />
-          </ErrorBoundary>
-        </section>
-        <section className="w-[30%] min-w-0 border-r border-slate-200">
-          <ErrorBoundary label="漏洞列表面板">
-            <VulnPanel
-              selectedId={selectedVuln?.id ?? null}
-              onSelect={setSelectedVuln}
-              onTriage={handleTriage}
-            />
-          </ErrorBoundary>
-        </section>
-        <section className="min-w-0 flex-1">
-          <ErrorBoundary label="AI 研判面板">
-            <TriagePanel
-              request={triageRequest}
-              selectedVuln={selectedVuln}
-              activeIndex={activeSource?.index ?? null}
-              onCitationClick={handleCitationClick}
-              onManualSend={handleManualSend}
-              onRerun={handleRerun}
-            />
-          </ErrorBoundary>
-        </section>
+        {view === 'workbench' && (
+          <>
+            <section className="w-[38%] min-w-0 border-r border-slate-200">
+              <ErrorBoundary label="PDF 溯源面板">
+                <PdfPanel source={activeSource} />
+              </ErrorBoundary>
+            </section>
+            <section className="w-[30%] min-w-0 border-r border-slate-200">
+              <ErrorBoundary label="漏洞列表面板">
+                <VulnPanel
+                  selectedId={selectedVuln?.id ?? null}
+                  onSelect={setSelectedVuln}
+                  onTriage={handleTriage}
+                  refreshNonce={refreshNonce}
+                />
+              </ErrorBoundary>
+            </section>
+            <section className="min-w-0 flex-1">
+              <ErrorBoundary label="AI 研判面板">
+                <TriagePanel
+                  request={triageRequest}
+                  selectedVuln={selectedVuln}
+                  activeIndex={activeSource?.index ?? null}
+                  onCitationClick={handleCitationClick}
+                  onManualSend={handleManualSend}
+                  onRerun={handleRerun}
+                  onWorkflowChanged={bumpRefresh}
+                  onOpenTickets={() => setView('tickets')}
+                />
+              </ErrorBoundary>
+            </section>
+          </>
+        )}
+        {view === 'approvals' && (
+          <section className="min-w-0 flex-1">
+            <ErrorBoundary label="待人工审批中心">
+              <ApprovalCenterPanel refreshNonce={refreshNonce} onResolved={bumpRefresh} />
+            </ErrorBoundary>
+          </section>
+        )}
+        {view === 'tickets' && (
+          <section className="min-w-0 flex-1">
+            <ErrorBoundary label="正式工单结果看板">
+              <TicketsBoardPanel refreshNonce={refreshNonce} />
+            </ErrorBoundary>
+          </section>
+        )}
         {batchOpen && (
           <section className="w-[320px] shrink-0 border-l border-slate-200">
             <ErrorBoundary label="批量上传进度面板">
-              <BatchUploadPanel />
+              <BatchUploadPanel onTaskFinished={bumpRefresh} />
             </ErrorBoundary>
           </section>
         )}

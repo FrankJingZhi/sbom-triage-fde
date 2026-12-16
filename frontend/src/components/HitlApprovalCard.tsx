@@ -1,27 +1,33 @@
 import { useState } from 'react'
 import { approveHitl, HitlConflictError } from '../api/client'
 import type {
+  FinalAction,
   HitlApproveResponse,
   HitlDecision,
   HitlPendingFrame,
-  TriageAction,
 } from '../types/triage'
 
 /** 触发原因 -> 中文标题（与后端 hitl_approvals.trigger_reason 对齐） */
 const TRIGGER_LABEL: Record<string, string> = {
   high_risk_upgrade_requires_approval: '高危升级需人工审批',
   vex_exemption_requires_approval: 'VEX 豁免需人工审批',
+  manual_review_requires_approval: '安全降级 / 转人工研判',
+  low_confidence_requires_approval: '低置信度需人工复核',
+  unverified_version_requires_approval: '目标版本未通过离线校验',
 }
 
-/** 动作枚举 -> 中文标签（与后端 TRIAGE_ACTIONS / VulnTriageResult.action 对齐） */
-const ACTION_LABEL: Record<TriageAction, string> = {
+/** 处置出口枚举 -> 中文标签（闭环升级：对齐后端 APPROVAL_FINAL_ACTIONS，
+ *  manual_review 不是处置出口；mitigate 为无补丁时的补偿性缓解措施） */
+const ACTION_LABEL: Record<FinalAction, string> = {
   upgrade: '升级修复（upgrade）',
   exempt_vex: 'VEX 豁免（exempt_vex）',
-  manual_review: '转人工研判（manual_review）',
+  mitigate: '补偿性缓解措施（mitigate）',
 }
 
 interface HitlApprovalCardProps {
   pending: HitlPendingFrame
+  /** 闭环：审批/驳回成功后回调（父级刷新中栏列表与顶部 Tab 角标） */
+  onResolved?: (res: HitlApproveResponse) => void
 }
 
 /** Day 10：可编辑「高危变更 / VEX 人工审批卡片」。
@@ -33,12 +39,15 @@ interface HitlApprovalCardProps {
  * - 409 -> 温和提示「该挂起单已处理」并锁定表单，绝不触发全局报错；
  * - 「驳回 / 暂不入库」-> decision=rejected，后端绝不建单。
  */
-export default function HitlApprovalCard({ pending }: HitlApprovalCardProps) {
+export default function HitlApprovalCard({ pending, onResolved }: HitlApprovalCardProps) {
   const triage = pending.proposal.triage_result
   const vulnMeta = pending.proposal.vuln_meta
   const aiVersion = triage.recommended_version ?? ''
 
-  const [action, setAction] = useState<TriageAction>(triage.action)
+  // 闭环：审批出口仅允许三条正式处置动作；AI 建议 manual_review 时默认 mitigate
+  const defaultAction: FinalAction =
+    triage.action === 'upgrade' || triage.action === 'exempt_vex' ? triage.action : 'mitigate'
+  const [action, setAction] = useState<FinalAction>(defaultAction)
   const [version, setVersion] = useState<string>(aiVersion)
   const [comment, setComment] = useState<string>('')
   const [submitting, setSubmitting] = useState<HitlDecision | null>(null)
@@ -49,10 +58,18 @@ export default function HitlApprovalCard({ pending }: HitlApprovalCardProps) {
   const locked = result !== null || conflict !== null
   const busy = submitting !== null
   const versionOverridden = version.trim() !== aiVersion
-  const actionOverridden = action !== triage.action
+  const actionOverridden = action !== defaultAction
 
   const submit = async (decision: HitlDecision) => {
     if (locked || busy) return
+    if (decision === 'approved' && action === 'mitigate' && comment.trim() === '') {
+      setError('mitigate 须填写补偿性缓解措施（审批备注）')
+      return
+    }
+    if (decision === 'approved' && action === 'upgrade' && version.trim() === '' && aiVersion === '') {
+      setError('upgrade 须填写目标修复版本')
+      return
+    }
     setSubmitting(decision)
     setError(null)
     try {
@@ -70,10 +87,18 @@ export default function HitlApprovalCard({ pending }: HitlApprovalCardProps) {
         review_comment: comment.trim() === '' ? undefined : comment.trim(),
       })
       setResult(res)
+      onResolved?.(res)
     } catch (err) {
       if (err instanceof HitlConflictError) {
-        // 409：温和提示 + 锁定表单，不触发 Day 9 全局错误降级
+        // 409：温和提示 + 锁定表单，不触发 Day 9 全局错误降级；
+        // 该单已被处理 -> 通知父级刷新列表与角标（与决策卡片行为一致）
         setConflict(err.message)
+        onResolved?.({
+          approval_id: pending.approval_id,
+          status: 'approved',
+          ticket_id: null,
+          ticket: null,
+        })
       } else {
         setError(err instanceof Error ? err.message : String(err))
       }
@@ -161,9 +186,9 @@ export default function HitlApprovalCard({ pending }: HitlApprovalCardProps) {
                 className='rounded border border-slate-300 bg-white px-2 py-1 text-[12px] focus:border-sky-400 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400'
                 value={action}
                 disabled={locked || busy}
-                onChange={(e) => setAction(e.target.value as TriageAction)}
+                onChange={(e) => setAction(e.target.value as FinalAction)}
               >
-                {(Object.keys(ACTION_LABEL) as TriageAction[]).map((a) => (
+                {(Object.keys(ACTION_LABEL) as FinalAction[]).map((a) => (
                   <option key={a} value={a}>
                     {ACTION_LABEL[a]}
                   </option>

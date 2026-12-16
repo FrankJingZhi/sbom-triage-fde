@@ -67,7 +67,12 @@ function MetricCard({ label, value, tone }: { label: string; value: number; tone
   );
 }
 
-export default function BatchUploadPanel() {
+interface BatchUploadPanelProps {
+  /** 闭环：批量研判到达终态（COMPLETED/FAILED）时通知父级刷新列表与角标 */
+  onTaskFinished?: () => void;
+}
+
+export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelProps) {
   const [file, setFile] = useState<File | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -118,6 +123,8 @@ export default function BatchUploadPanel() {
             }
             storeTaskId(null);
             stopPolling();
+            // 闭环：批量研判完成 -> 刷新中栏列表与顶部 Tab 角标
+            onTaskFinished?.();
             return;
           }
           schedulePoll(id);
@@ -143,7 +150,7 @@ export default function BatchUploadPanel() {
         }
       }, POLL_INTERVAL_MS);
     },
-    [stopPolling],
+    [stopPolling, onTaskFinished],
   );
 
   /** 启动对指定任务的轮询（上传成功后 / 刷新恢复时调用） */

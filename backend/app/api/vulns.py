@@ -38,18 +38,80 @@ _SCOPE_FILTER = """
            OR tenant_id = ANY(:allowed_tenants))
 """
 
+# 闭环升级：LEFT JOIN 最新一条 hitl_approvals / vuln_tickets（按 vuln_id 回链，
+# 历史数据经 proposal_json.vuln_meta.id / scan_id 兜底关联），为每条漏洞附加
+# workflow_status 与审批/工单计算字段。DISTINCT ON 保证每漏洞只取最新一条。
+_LATEST_APPROVAL_JOIN = """
+    LEFT JOIN LATERAL (
+        SELECT a.id, a.status
+        FROM hitl_approvals a
+        WHERE a.vuln_id = v.id
+           OR (a.vuln_id IS NULL
+               AND a.proposal_json -> 'vuln_meta' ->> 'id' ~ '^[0-9]+$'
+               AND (a.proposal_json -> 'vuln_meta' ->> 'id')::int = v.id)
+           OR (a.vuln_id IS NULL
+               AND a.proposal_json -> 'vuln_meta' ->> 'id' IS NULL
+               AND a.proposal_json -> 'vuln_meta' ->> 'scan_id' = v.scan_id
+               AND a.cve_id = v.cve_id AND a.package_name = v.pkg_name)
+        ORDER BY a.created_at DESC, a.id
+        LIMIT 1
+    ) la ON TRUE
+"""
+
+_LATEST_TICKET_JOIN = """
+    LEFT JOIN LATERAL (
+        SELECT t.id, t.final_action, t.final_fixed_version, t.approval_source,
+               COALESCE(t.final_rationale, t.vex_justification, t.review_comment) AS note
+        FROM vuln_tickets t
+        WHERE t.vuln_id = v.id
+           OR (t.vuln_id IS NULL AND t.approval_id IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM hitl_approvals a2
+                   WHERE a2.id = t.approval_id
+                     AND a2.proposal_json -> 'vuln_meta' ->> 'id' ~ '^[0-9]+$'
+                     AND (a2.proposal_json -> 'vuln_meta' ->> 'id')::int = v.id
+               ))
+           OR (t.vuln_id IS NULL AND t.approval_id IS NULL
+               AND t.tenant_id = v.tenant_id
+               AND t.cve_id = v.cve_id AND t.package_name = v.pkg_name)
+        ORDER BY t.created_at DESC, t.id DESC
+        LIMIT 1
+    ) lt ON TRUE
+"""
+
 LIST_VULNS_SQL = text(
     """
-    SELECT id, scan_id, cve_id, pkg_name, installed_version, fixed_version,
-           severity, pkg_path, dep_scope, raw_json
-    FROM sbom_vulns
-    WHERE (CAST(:dep_scope AS text) IS NULL OR dep_scope = :dep_scope)
+    SELECT v.id, v.scan_id, v.cve_id, v.pkg_name, v.installed_version,
+           v.fixed_version, v.severity, v.pkg_path, v.dep_scope, v.raw_json,
+           la.id AS approval_id, la.status AS approval_status,
+           lt.id AS ticket_id, lt.final_action AS ticket_action,
+           lt.approval_source, lt.final_fixed_version AS final_target_version,
+           lt.note AS final_note,
+           CASE
+               WHEN lt.id IS NOT NULL THEN 'ticketed'
+               WHEN la.status = 'pending' THEN 'pending_approval'
+               WHEN v.dep_scope = 'dev_only' THEN 'ignored_dev'
+               ELSE 'untriaged'
+           END AS workflow_status
+    FROM sbom_vulns v
     """
-    + _SCOPE_FILTER
+    + _LATEST_APPROVAL_JOIN
+    + _LATEST_TICKET_JOIN
     + """
-    ORDER BY id
+    WHERE (CAST(:dep_scope AS text) IS NULL OR v.dep_scope = :dep_scope)
+    """
+    + _SCOPE_FILTER.replace("classification =", "v.classification =")
+        .replace("tenant_id =", "v.tenant_id =")
+    + """
+    ORDER BY v.id
     """
 )
+
+# workflow_filter：todo = untriaged + pending_approval；done = ticketed + ignored_dev
+_WORKFLOW_FILTERS = {
+    "todo": ("untriaged", "pending_approval"),
+    "done": ("ticketed", "ignored_dev"),
+}
 
 COUNT_BY_SCOPE_SQL = text(
     """
@@ -111,6 +173,9 @@ def build_dependency_chain(
 def list_vulns(
     request: Request,
     dep_scope: str | None = Query(default=None, description="依赖范围过滤"),
+    workflow_filter: str = Query(
+        default="all", description="all/todo/done（todo=待研判+待审批，done=已建单+dev去噪）"
+    ),
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -118,6 +183,11 @@ def list_vulns(
 
     dep_scope Tab 统计不受 dep_scope 筛选影响，但严格受租户/密级硬过滤约束，
     绝不统计/暴露越权数据。
+
+    闭环升级：每条漏洞附加 workflow_status（ticketed > pending_approval >
+    ignored_dev > untriaged）与 approval_id / ticket_id / ticket_action /
+    approval_source / final_target_version / final_note；workflow_filter
+    支持 all/todo/done 三档筛选。
     """
     log_auth_context(current_user, path=request.url.path)
     if dep_scope is not None and dep_scope not in _DEP_SCOPES:
@@ -125,10 +195,17 @@ def list_vulns(
             status_code=422,
             detail=f"dep_scope 仅支持 {'/'.join(_DEP_SCOPES)}",
         )
+    if workflow_filter not in ("all", "todo", "done"):
+        raise HTTPException(
+            status_code=422, detail="workflow_filter 仅支持 all/todo/done"
+        )
     access = resolve_access_scope(current_user).sql_params()
     rows = db.execute(
         LIST_VULNS_SQL, {"dep_scope": dep_scope, **access}
     ).mappings().all()
+    if workflow_filter != "all":
+        allowed = _WORKFLOW_FILTERS[workflow_filter]
+        rows = [row for row in rows if row["workflow_status"] in allowed]
     scope_counts = {scope: 0 for scope in _DEP_SCOPES}
     for row in db.execute(COUNT_BY_SCOPE_SQL, access).mappings().all():
         scope = row["dep_scope"]
@@ -149,6 +226,14 @@ def list_vulns(
             "dependency_chain": build_dependency_chain(
                 row["pkg_name"], row["pkg_path"], row["dep_scope"], row["raw_json"]
             ),
+            # 闭环升级：工作流计算字段（无则 null）
+            "workflow_status": row["workflow_status"],
+            "approval_id": row["approval_id"],
+            "ticket_id": row["ticket_id"],
+            "ticket_action": row["ticket_action"],
+            "approval_source": row["approval_source"],
+            "final_target_version": row["final_target_version"],
+            "final_note": row["final_note"],
         }
         for row in rows
     ]

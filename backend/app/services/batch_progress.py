@@ -83,11 +83,16 @@ def write_progress(
     skipped_dev_only: int,
     failed: int,
     only_if_absent: bool = False,
+    auto_ticketed_count: int | None = None,
+    pending_approval_count: int | None = None,
 ) -> dict[str, Any]:
     """写进度 JSON（SETEX TTL 3600）。
 
     only_if_absent=True 用于投递接口写 PENDING 占位：SET NX，
     避免与 Worker 已写入的 RUNNING 竞态覆盖。
+
+    闭环升级：双轨分流计数 auto_ticketed_count / pending_approval_count
+    仅在显式传入时写入（Day 16 基础字段契约不变，投递占位不带计数）。
     """
     payload = {
         "task_id": task_id,
@@ -102,6 +107,10 @@ def write_progress(
         "failed": failed,
         "updated_at": datetime.now(_TZ).isoformat(timespec="milliseconds"),
     }
+    if auto_ticketed_count is not None:
+        payload["auto_ticketed_count"] = int(auto_ticketed_count)
+    if pending_approval_count is not None:
+        payload["pending_approval_count"] = int(pending_approval_count)
     value = json.dumps(payload, ensure_ascii=False)
     client = get_redis()
     if only_if_absent:

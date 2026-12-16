@@ -205,14 +205,22 @@ def test_real_mode_scope_and_hitl(monkeypatch, progress_writes):
     monkeypatch.setattr(task_mod, "run_guarded_triage", _fake_guarded)
     captured_approval: dict = {}
 
-    def _fake_pending(db, *, triage_result, vuln_meta, trigger_reason, proposal):
+    def _fake_dispatch(db, *, triage_result, vuln_meta, similarity_score,
+                       proposal, scope=None, **kw):
+        # 统一双轨分流器替身：HIGH upgrade 必进人工门禁（与真实规则一致）
+        from app.services.triage_dispatcher import hitl_trigger_reason
+        reason = hitl_trigger_reason(
+            triage_result.action, vuln_meta.get("severity"), similarity_score, True
+        )
+        assert reason is not None, "HIGH upgrade 必须进人工门禁"
         captured_approval.update(
-            trigger_reason=trigger_reason, proposal=proposal,
+            trigger_reason=reason, proposal=proposal,
             package_name=triage_result.pkg_name,
         )
-        return "approval-uuid-test"
+        return {"outcome": "pending_approval",
+                "approval_id": "approval-uuid-test", "trigger_reason": reason}
 
-    monkeypatch.setattr(task_mod, "create_pending_approval", _fake_pending)
+    monkeypatch.setattr(task_mod, "dispatch_triage_outcome", _fake_dispatch)
 
     items = [
         _mk_item(),  # HIGH upgrade -> HITL pending 落库
@@ -239,6 +247,11 @@ def test_real_mode_scope_and_hitl(monkeypatch, progress_writes):
     assert captured_approval["trigger_reason"] == "high_risk_upgrade_requires_approval"
     assert captured_approval["proposal"]["source"] == "celery_batch"
     assert any(s.committed for s in sessions)  # 仅 pending 入库后提交
+    # 闭环升级：双轨计数进 summary 与最终进度
+    assert summary["pending_approval_count"] == 2
+    assert summary["auto_ticketed_count"] == 0
+    assert progress_writes[-1]["pending_approval_count"] == 2
+    assert progress_writes[-1]["auto_ticketed_count"] == 0
 
 
 def test_real_mode_out_of_scope_vuln_isolated(monkeypatch, progress_writes):

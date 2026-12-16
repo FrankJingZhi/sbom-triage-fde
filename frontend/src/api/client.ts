@@ -1,12 +1,17 @@
 import type {
   DepScope,
+  HitlApprovalStatusFilter,
+  HitlApprovalsResponse,
   HitlApprovePayload,
   HitlApproveResponse,
+  TicketFilters,
+  TicketListResponse,
   TriageErrorKind,
   TriageStreamPayload,
   UploadSubmitResponse,
   UploadTaskStatusResponse,
   VulnListResponse,
+  WorkflowFilter,
 } from '../types/triage';
 import { authFetch, API_BASE_URL } from '../lib/auth';
 import { consumeSSEStream, type SSEFrame } from '../utils/sse';
@@ -36,10 +41,17 @@ export async function fetchDocumentPdf(docName: string): Promise<ArrayBuffer> {
   return res.arrayBuffer();
 }
 
-/** GET /api/vulns（可选 dep_scope 过滤；Day 12：scope_counts 为当前角色可见范围内的统计） */
-export async function fetchVulns(depScope?: DepScope): Promise<VulnListResponse> {
-  const qs = depScope ? '?dep_scope=' + encodeURIComponent(depScope) : '';
-  const res = await authFetch(API_BASE_URL + '/api/vulns' + qs);
+/** GET /api/vulns（可选 dep_scope 过滤 + 闭环 workflow_filter=todo|done|all；
+ *  Day 12：scope_counts 为当前角色可见范围内的统计） */
+export async function fetchVulns(
+  depScope?: DepScope,
+  workflowFilter?: WorkflowFilter,
+): Promise<VulnListResponse> {
+  const params = new URLSearchParams();
+  if (depScope) params.set('dep_scope', depScope);
+  if (workflowFilter && workflowFilter !== 'all') params.set('workflow_filter', workflowFilter);
+  const qs = params.toString();
+  const res = await authFetch(API_BASE_URL + '/api/vulns' + (qs ? '?' + qs : ''));
   if (!res.ok) {
     let detail = 'HTTP ' + res.status;
     try {
@@ -182,6 +194,41 @@ export async function approveHitl(
     throw new Error('审批提交失败：' + detail);
   }
   return (await res.json()) as HitlApproveResponse;
+}
+
+/** ===== 闭环：待人工审批中心 + 正式工单结果看板 ===== */
+
+/** GET /api/hitl/approvals?status=pending|approved|rejected|all（默认 pending）。
+ *  JWT 鉴权 + 租户硬过滤由后端裁决；401 全局拦截，其余非 2xx 抛错由视图内联展示。 */
+export async function fetchHitlApprovals(
+  status: HitlApprovalStatusFilter = 'pending',
+  signal?: AbortSignal,
+): Promise<HitlApprovalsResponse> {
+  const res = await authFetch(
+    API_BASE_URL + '/api/hitl/approvals?status=' + encodeURIComponent(status),
+    { signal },
+  );
+  if (!res.ok) {
+    throw new Error('GET /api/hitl/approvals 失败：' + (await readErrorDetail(res)));
+  }
+  return (await res.json()) as HitlApprovalsResponse;
+}
+
+/** GET /api/tickets（created_at DESC；可选 action / approval_source 筛选）。
+ *  「正式工单结果」看板与 Day 18 Chrome 插件的统一数据源。 */
+export async function fetchTickets(
+  filters?: TicketFilters,
+  signal?: AbortSignal,
+): Promise<TicketListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.action) params.set('action', filters.action);
+  if (filters?.approval_source) params.set('approval_source', filters.approval_source);
+  const qs = params.toString();
+  const res = await authFetch(API_BASE_URL + '/api/tickets' + (qs ? '?' + qs : ''), { signal });
+  if (!res.ok) {
+    throw new Error('GET /api/tickets 失败：' + (await readErrorDetail(res)));
+  }
+  return (await res.json()) as TicketListResponse;
 }
 
 /** ===== Day 17：批量 SBOM 上传 + 任务进度查询 =====

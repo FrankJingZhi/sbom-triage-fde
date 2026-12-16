@@ -519,6 +519,16 @@ def test_structured_redaction_audit_precedes_triage_result(monkeypatch):
         }, context=validation_context)
 
     monkeypatch.setattr(triage_guardrail, "run_structured_triage", fake_runner)
+    # 闭环契约：manual_review 降级进人工门禁；本用例聚焦审计帧序，
+    # 分流入库用替身截获（零 DB，不向真实库写入 mock 挂起记录）。
+    monkeypatch.setattr(
+        triage_sse, "_dispatch_sync",
+        lambda *a, **k: {
+            "outcome": "pending_approval",
+            "approval_id": "approval-day15-mock",
+            "trigger_reason": "manual_review_requires_approval",
+        },
+    )
 
     async def collect():
         return [

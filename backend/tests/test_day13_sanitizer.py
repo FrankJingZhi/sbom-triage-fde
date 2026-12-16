@@ -518,6 +518,16 @@ def test_structured_stream_redaction_end_to_end(monkeypatch, caplog):
     monkeypatch.setattr(triage_guardrail, "run_structured_triage", fake_runner)
     # run_guarded_triage 内部 desanitize 由 structured_triage 完成；替身直接
     # 返回占位符文本时，SSE 层用 outcome.redaction_audit 校验审计元信息。
+    # 闭环契约：manual_review 降级统一进人工门禁（仅 pending，绝不建单）；
+    # 本用例聚焦脱敏，挂起入库用替身截获（零 DB）。
+    monkeypatch.setattr(
+        triage_sse, "_dispatch_sync",
+        lambda *a, **k: {
+            "outcome": "pending_approval",
+            "approval_id": "approval-day13-mock",
+            "trigger_reason": "manual_review_requires_approval",
+        },
+    )
 
     async def collect():
         return [
@@ -535,7 +545,9 @@ def test_structured_stream_redaction_end_to_end(monkeypatch, caplog):
     assert names[0] == "meta"
     assert names.index("citations") < names.index("triage_result")
     assert names[-1] == "done"
-    assert by_name["done"]["hitl_required"] is False
+    # 闭环契约：manual_review 降级进人工门禁（hitl_pending + hitl_required=True）
+    assert by_name["done"]["hitl_required"] is True
+    assert by_name["hitl_pending"]["approval_id"] == "approval-day13-mock"
 
     # 传给 runner 的上下文零明文
     for secret in (FAKE_AKSK, FAKE_HOST, FAKE_IP, "git.corp.local", "10.24.8.15"):

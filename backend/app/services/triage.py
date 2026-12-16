@@ -75,7 +75,7 @@ def _scope_filter(alias: str = "") -> str:
 FETCH_VULN_BY_ID_SQL = text(
     """
     SELECT id, scan_id, cve_id, pkg_name, installed_version, fixed_version,
-           severity, pkg_path, dep_scope
+           severity, pkg_path, dep_scope, tenant_id, classification
     FROM sbom_vulns
     WHERE id = :vuln_id AND scan_id = :scan_id
     """
@@ -85,7 +85,7 @@ FETCH_VULN_BY_ID_SQL = text(
 FETCH_VULN_BY_CVE_SQL = text(
     """
     SELECT id, scan_id, cve_id, pkg_name, installed_version, fixed_version,
-           severity, pkg_path, dep_scope
+           severity, pkg_path, dep_scope, tenant_id, classification
     FROM sbom_vulns
     WHERE scan_id = :scan_id AND cve_id = :cve_id
     """
