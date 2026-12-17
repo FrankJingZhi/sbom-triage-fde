@@ -7,6 +7,8 @@
     "dev:old-portal": "uv --project backend run python -m http.server 8090 --directory mock-legacy-vuln-portal",
     "dev:frontend": "npm --prefix frontend run dev",
     "build:frontend": "npm --prefix frontend run build",
-    "test:backend": "uv --project backend run pytest -v -s"
+    "test:backend": "uv --project backend run pytest -v -s",
+    "verify:day19-dom": "node scripts/verify_day19_dom.mjs",
+    "verify:day19-frontend": "npm --prefix frontend run build && node scripts/verify_day19_frontend.mjs"
   }
 }

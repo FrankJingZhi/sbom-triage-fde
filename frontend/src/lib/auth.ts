@@ -152,7 +152,10 @@ export async function login(username: string, password: string): Promise<AuthUse
 
 /** 安全登出 / 切换账号：清空内存态与 sessionStorage。
  *  App 侧以 session 为门禁卸载整个工作区（对话记录 / 研判流 / redaction_audit
- *  审计缓存随之销毁，SSE 由组件卸载 cleanup 自动 abort），防跨租户残留。 */
+ *  审计缓存随之销毁，SSE 由组件卸载 cleanup 自动 abort），防跨租户残留。
+ *  Day 19：批量上传面板随工作区卸载清理轮询定时器；localStorage 活跃任务
+ *  按 tenantId 隔离保留（sbom_active_batch_task:${tenantId}），切回同租户可续接，
+ *  绝不在登出时误清其他租户的活跃任务记录。 */
 export function logout(): void {
   restorePromise = null;
   persistSession(null);

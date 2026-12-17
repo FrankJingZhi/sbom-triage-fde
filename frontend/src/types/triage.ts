@@ -337,8 +337,11 @@ export interface RedactionAuditPayload {
  *  GET /api/triage/tasks/{task_id}）与 backend/app/services/batch_progress.py
  *  的 write_upload_progress 字段契约（严禁臆造字段）。 */
 
-/** 上传任务对外状态（QUEUED/RUNNING/COMPLETED/FAILED；FAILURE 为 Celery 终态兜底） */
-export type UploadTaskStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'FAILURE' | 'PENDING';
+/** 上传任务对外状态（QUEUED/RUNNING/COMPLETED/FAILED；FAILURE 为 Celery 终态兜底；
+ *  Day 19 心跳判定兼容小写 queued/pending/processing/running 与 succeeded） */
+export type UploadTaskStatus =
+  | 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'FAILURE' | 'PENDING'
+  | 'queued' | 'pending' | 'processing' | 'running' | 'completed' | 'succeeded' | 'failed';
 
 /** 4 阶段 + 排队/失败终态（对齐后端 UPLOAD_STAGE_LABELS） */
 export type UploadTaskStage =
@@ -385,7 +388,8 @@ export interface UploadSubmitResponse {
   poll_url: string;
 }
 
-/** GET /api/triage/tasks/{task_id} 200 响应体（Day 16 合并结构 + Day 17 进度字段） */
+/** GET /api/triage/tasks/{task_id} 200 响应体（Day 16 合并结构 + Day 17 进度字段
+ *  + Day 19 心跳超时判定 is_stale / stale_seconds / stale_reason） */
 export interface UploadTaskStatusResponse {
   task_id: string;
   batch_id: string | null;
@@ -394,4 +398,7 @@ export interface UploadTaskStatusResponse {
   progress: UploadTaskProgress | null;
   result: Record<string, unknown> | null;
   error: string | null;
+  is_stale: boolean;
+  stale_seconds: number | null;
+  stale_reason: string | null;
 }

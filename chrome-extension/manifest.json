@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "SBOM Triage FDE 工单助手",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3Ed5UnZUXaVEw1Kt/g0WbfkxtSN/R9H3EVbiZ3yKfq1hCeD3dc916QE3MR0GG1m6ThetCKG8murT59filePjDVozHBbI19Ljbqul5KlleGSTCp2EKvSLBNPSXfhzc0YOo/Slx8YOi7l4Eo1D4V6fUbCZkDam0u4lA/a0tWsVj/offRu5snPVVxVJLexDA2J88llL1OZ9WXfgqEmuWdQRJ7S1HqNHzSzexTqo9sQSmu89xZ4sHDmTd7z152ci3dTqAXE1tnrhnqWVgBvRQ50xJHX13qxjP7wbueGeTRmc2n6fXJBDHCgTTFzs1KFz2Noijkrgyn/Y8VtfASxu4uRXFQIDAQAB",
-  "description": "Day 18：老旧内网漏洞平台侧边栏助手——JWT 登录、正式工单查询与回填通道预留（仅本地演示，全部为公开开源组件模拟数据）。",
+  "description": "Day 19：老旧内网漏洞平台侧边栏助手——JWT 登录、正式工单查询与无语义 DOM 一键回填（仅本地演示，全部为公开开源组件模拟数据）。",
   "permissions": [
     "sidePanel",
     "storage",
     "activeTab",
-    "tabs"
+    "tabs",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1:8000/*",

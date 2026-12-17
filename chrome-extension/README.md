@@ -1,4 +1,4 @@
-# SBOM Triage FDE 侧边栏插件（Day 18 交付二）
+# SBOM Triage FDE 侧边栏插件（Day 19 交付）
 
 Chrome Manifest V3，纯原生 HTML/CSS/JS，零构建。
 
@@ -21,5 +21,8 @@ Chrome Manifest V3，纯原生 HTML/CSS/JS，零构建。
 - 会话持久化 `chrome.storage.local`（access_token/username/role/tenant_id），重开自动恢复；退出清空全部 local 存储与内存工单。
 - HTTP 401 → 清 Token、退回登录页、提示「登录已过期，请重新登录」；网络失败 → 醒目错误条。
 - 顶部状态灯经 `chrome.tabs.sendMessage(PING_LEGACY_PORTAL)` 探测老旧平台（8090），非目标页/切换不抛未捕获异常。
-- 每张卡片底部为置灰「自动回填（Day 19 开放）」占位按钮；Day 20 悬停联动走同一消息通道。
+- 每张卡片底部「一键回填到当前页」：`chrome.tabs.query` 取激活标签页 → `sendMessage(SBOM_BACKFILL_TICKET, payload)`；
+  未注入时 `chrome.scripting.executeScript` 兜底注入 `content.js`；回执 `{ok, filledFields, missingFields, message}` 就地展示。
+- content script 无语义锚点定位（label/th/行文本 + htmlFor/closest/兄弟节点），原生 setter + input/change/blur；
+  先填处置动作等一个渲染帧，再填其余字段；exempt_vex/mitigate 清空目标版本。
 - MV3 CSP：无内联脚本/事件属性，全部文本经 `textContent` 渲染。

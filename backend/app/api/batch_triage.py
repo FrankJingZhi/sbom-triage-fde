@@ -12,6 +12,11 @@
   进度 Key 过期后兜底用 result backend 保存的 kwargs（result_extended）
   校验归属；两处都查不到归属信息时 404（fail-closed）。
 
+Day 19 新增：
+- 心跳超时判定：非终态（queued/pending/processing/running）且
+  now - progress.updated_at > BATCH_TASK_STALE_SECONDS（默认 90s）时，
+  响应显式返回 is_stale=True / stale_seconds / stale_reason，不伪造成功状态。
+
 Day 17 新增：
 - POST /api/triage/upload：multipart/form-data 文件字段 file（.json，
   <=50MB），流式分块写入 backend/tmp/uploads/{task_id}.json + 快速 JSON
@@ -22,6 +27,7 @@ Day 17 新增：
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import uuid
@@ -35,6 +41,7 @@ from app.access import reject_forged_scope_params, resolve_access_scope
 from app.auth import CurrentUser, get_current_user, log_auth_context
 from app.celery_app import celery_app
 from app.services.batch_progress import (
+    evaluate_staleness,
     get_redis,
     progress_key,
     read_progress,
@@ -155,7 +162,7 @@ def get_batch_task_status(
     request: Request,
     current_user: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """任务状态：Celery 状态 + Redis 进度合并；租户归属校验后才返回。"""
+    """任务状态：Celery 状态 + Redis 进度合并 + 心跳超时判定；租户归属校验后才返回。"""
     log_auth_context(current_user, path=request.url.path)
     try:
         progress = read_progress(task_id)
@@ -201,6 +208,9 @@ def get_batch_task_status(
     else:
         status = "PENDING"
 
+    # Day 19：心跳超时兜底——仅对非终态判定；updated_at 取进度 JSON（UTC ISO-8601）
+    staleness = evaluate_staleness(status, (progress or {}).get("updated_at"))
+
     return {
         "task_id": task_id,
         "batch_id": (progress or {}).get("batch_id")
@@ -210,6 +220,9 @@ def get_batch_task_status(
         "progress": progress,
         "result": result,
         "error": error,
+        "is_stale": staleness["is_stale"],
+        "stale_seconds": staleness["stale_seconds"],
+        "stale_reason": staleness["stale_reason"],
     }
 
 
@@ -222,35 +235,51 @@ UPLOAD_TMP_DIR = _REPO_ROOT / "backend" / "tmp" / "uploads"
 
 
 def _sniff_json_structure(path: Path) -> None:
-    """快速抽检（远小于 1s）：文件必须为合法 JSON 对象/数组且非空。
+    """快速抽检（远小于 1s）：文件必须为合法 UTF-8 JSON 对象/数组且非空。
 
+    - UTF-8 硬校验：增量解码器逐块 decode，非法字节序列立刻 400；
     - 头部抽检：首个非空白字符必须是 '{' 或 '['，否则立刻 400；
-    - 小文件（<=1MB）整体 json.load 严格校验，损坏直接 400；
+    - 小文件（<=1MB）整体 json.loads 严格校验，损坏直接 400；
     - 大文件尾部抽检：最后一个非空白字符必须是 '}' 或 ']'，
       截断/损坏的尾部立刻 400（完整解析由 Worker parsing 阶段兜底，
       失败标记 FAILED，绝不影响投递时延红线）。
     """
     size = path.stat().st_size
-    with path.open("rb") as fp:
-        head = fp.read(4096)
-        if not head.strip():
-            raise ValueError("文件内容为空")
-        first = head.lstrip()[:1]
-        if first not in (b"{", b"["):
-            raise ValueError("文件头部不是合法 JSON 对象/数组（须以 { 或 [ 开头）")
-        if size <= 1024 * 1024:
-            fp.seek(0)
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    first_text = ""
+    last_bytes = b""
+    with path.open("rb") as fp:  # 二进制分块 + 显式 UTF-8 增量解码
+        while True:
+            chunk = fp.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
             try:
-                data = json.loads(fp.read().decode("utf-8"))
-            except (ValueError, UnicodeDecodeError) as exc:
-                raise ValueError(f"JSON 解析失败：{exc}") from exc
-            if not isinstance(data, (dict, list)):
-                raise ValueError("JSON 顶层必须是对象或数组")
-        else:
-            fp.seek(max(0, size - 4096))
-            tail = fp.read().rstrip()
-            if not tail or tail[-1:] not in (b"}", b"]"):
-                raise ValueError("文件尾部不是合法 JSON 结束符（疑似截断/损坏）")
+                text = decoder.decode(chunk, final=False)
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"文件不是合法 UTF-8 编码：{exc}") from exc
+            if len(first_text) < 8192:
+                first_text += text
+            last_bytes = chunk
+        try:
+            first_text += decoder.decode(b"", final=True)
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"文件不是合法 UTF-8 编码（尾部截断）：{exc}") from exc
+    stripped = first_text.lstrip("\ufeff \t\r\n")
+    if not stripped:
+        raise ValueError("文件内容为空")
+    if stripped[0] not in "{[":
+        raise ValueError("文件头部不是合法 JSON 对象/数组（须以 { 或 [ 开头）")
+    if size <= 1024 * 1024:
+        try:
+            data = json.loads(first_text)
+        except ValueError as exc:
+            raise ValueError(f"JSON 解析失败：{exc}") from exc
+        if not isinstance(data, (dict, list)):
+            raise ValueError("JSON 顶层必须是对象或数组")
+    else:
+        tail = last_bytes.rstrip()
+        if not tail or tail[-1:] not in (b"}", b"]"):
+            raise ValueError("文件尾部不是合法 JSON 结束符（疑似截断/损坏）")
 
 
 @router.post("/upload", status_code=202)

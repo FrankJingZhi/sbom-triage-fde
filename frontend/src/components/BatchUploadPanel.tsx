@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchUploadTaskStatus, uploadSbomFile, UploadApiError } from '../api/client';
-import { readStoredTaskId, storeTaskId } from '../lib/batchTask';
+import {
+  clearActiveBatchTask,
+  readActiveBatchTask,
+  storeActiveBatchTask,
+} from '../lib/batchTask';
 import type {
   UploadSubmitResponse,
   UploadTaskProgress,
@@ -9,14 +13,18 @@ import type {
   UploadTaskStatusResponse,
 } from '../types/triage';
 
-/** Day 17：批量 SBOM 上传与分阶段实时进度面板。
+/** Day 19：批量 SBOM 上传与分阶段实时进度面板（F5 强刷无缝续接 + 心跳超时兜底）。
  *
  * 契约事实源：
  * - POST /api/triage/upload -> 202 { task_id, status:"QUEUED", stage:"queued", poll_url }
- * - GET  /api/triage/tasks/{task_id} -> { status, progress: UploadTaskProgress, ... }
- * - 轮询：递归 setTimeout（600ms）+ AbortController；组件卸载清理定时器并中止在途请求；
- *   COMPLETED / FAILED（含 Celery FAILURE 兜底）停止轮询；
- * - task_id 写入 localStorage（sbom_active_task_id），刷新后自动恢复轮询。 */
+ *   202 后立即持久化 { taskId, tenantId, filename, savedAt } 到
+ *   localStorage[sbom_active_batch_task:${tenantId}]（按租户隔离，防切换账号串单）。
+ * - GET /api/triage/tasks/{task_id} -> { status, progress, is_stale, stale_seconds, stale_reason, ... }
+ * - 轮询：递归 setTimeout（600ms）+ AbortController；组件卸载 / 切换账号 / 登出清理定时器。
+ * - 终止守卫：
+ *   终态（COMPLETED/succeeded/FAILED/FAILURE）-> 停轮询 + 清 localStorage + 刷新列表；
+ *   is_stale=true -> 停轮询 + 琥珀/红色心跳告警（最后心跳时间 + 卡住秒数）+「清除并重新上传」；
+ *   401/403/404 -> 停轮询 + 清无效本地缓存。 */
 
 const POLL_INTERVAL_MS = 600;
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -45,16 +53,35 @@ const STATUS_BADGE: Record<UploadTaskStatus, { label: string; cls: string }> = {
   COMPLETED: { label: '已完成', cls: 'border-emerald-300 bg-emerald-50 text-emerald-700' },
   FAILED: { label: '失败', cls: 'border-rose-300 bg-rose-50 text-rose-700' },
   FAILURE: { label: '失败', cls: 'border-rose-300 bg-rose-50 text-rose-700' },
+  queued: { label: '排队中', cls: 'border-slate-300 bg-slate-50 text-slate-600' },
+  pending: { label: '排队中', cls: 'border-slate-300 bg-slate-50 text-slate-600' },
+  processing: { label: '研判中', cls: 'border-sky-300 bg-sky-50 text-sky-700' },
+  running: { label: '研判中', cls: 'border-sky-300 bg-sky-50 text-sky-700' },
+  completed: { label: '已完成', cls: 'border-emerald-300 bg-emerald-50 text-emerald-700' },
+  succeeded: { label: '已完成', cls: 'border-emerald-300 bg-emerald-50 text-emerald-700' },
+  failed: { label: '失败', cls: 'border-rose-300 bg-rose-50 text-rose-700' },
 };
 
-function isTerminal(status: UploadTaskStatus): boolean {
-  return status === 'COMPLETED' || status === 'FAILED' || status === 'FAILURE';
+const TERMINAL_STATUSES = new Set<string>([
+  'COMPLETED', 'SUCCEEDED', 'FAILED', 'FAILURE', 'SUCCESS',
+  'completed', 'succeeded', 'failed', 'failure', 'success',
+]);
+
+function isTerminal(status: string | null | undefined): boolean {
+  return status != null && TERMINAL_STATUSES.has(status);
 }
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return bytes + ' B';
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
   return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function formatHeartbeat(iso: string | null | undefined): string {
+  if (!iso) return '未知';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', { hour12: false });
 }
 
 /** 实时指标卡片 */
@@ -68,26 +95,36 @@ function MetricCard({ label, value, tone }: { label: string; value: number; tone
 }
 
 interface BatchUploadPanelProps {
-  /** 闭环：批量研判到达终态（COMPLETED/FAILED）时通知父级刷新列表与角标 */
+  /** 当前登录租户（localStorage key 隔离维度；切换账号时组件 remount） */
+  tenantId: string;
+  /** 闭环：批量研判到达终态时通知父级刷新漏洞列表 / 待人工审批 / 正式工单与角标 */
   onTaskFinished?: () => void;
 }
 
-export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelProps) {
+export default function BatchUploadPanel({ tenantId, onTaskFinished }: BatchUploadPanelProps) {
   const [file, setFile] = useState<File | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [taskId, setTaskId] = useState<string | null>(null);
+  const [taskFilename, setTaskFilename] = useState<string | null>(null);
   const [taskStatus, setTaskStatus] = useState<UploadTaskStatus | null>(null);
   const [progress, setProgress] = useState<UploadTaskProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pollWarning, setPollWarning] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [staleInfo, setStaleInfo] = useState<{
+    reason: string;
+    seconds: number | null;
+    lastHeartbeat: string | null;
+  } | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const tenantRef = useRef(tenantId);
+  tenantRef.current = tenantId;
 
   /** 清理轮询定时器 + 中止在途请求（卸载 / 停止轮询 / 重新上传时调用） */
   const stopPolling = useCallback(() => {
@@ -99,9 +136,24 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
     abortRef.current = null;
   }, []);
 
-  /** 递归 setTimeout 轮询：每 600ms 一次，终态停止；网络抖动保留进度并提示重试 */
+  /** 终态统一收尾：停轮询 + 清当前租户缓存 + 刷新漏洞/待审/工单列表 */
+  const finishTerminal = useCallback(
+    (data: UploadTaskStatusResponse) => {
+      if (!['COMPLETED', 'completed', 'succeeded', 'SUCCEEDED'].includes(data.status)) {
+        const detail =
+          data.progress?.errors?.[0]?.error ?? data.error ?? '任务执行失败';
+        setError('批量研判失败：' + detail);
+      }
+      clearActiveBatchTask(tenantRef.current);
+      stopPolling();
+      onTaskFinished?.();
+    },
+    [stopPolling, onTaskFinished],
+  );
+
+  /** 递归 setTimeout 轮询：每 600ms 一次；终态 / is_stale / 401/403/404 停止 */
   const schedulePoll = useCallback(
-    (id: string) => {
+    (id: string, immediate = false) => {
       timerRef.current = setTimeout(async () => {
         if (!mountedRef.current) return;
         const controller = new AbortController();
@@ -111,33 +163,43 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
             id,
             controller.signal,
           );
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || controller.signal.aborted) return;
           setPollWarning(null);
           setTaskStatus(data.status);
           if (data.progress) setProgress(data.progress);
-          if (isTerminal(data.status)) {
-            if (data.status !== 'COMPLETED') {
-              const detail =
-                data.progress?.errors?.[0]?.error ?? data.error ?? '任务执行失败';
-              setError('批量研判失败：' + detail);
-            }
-            storeTaskId(null);
+
+          // Day 19：心跳超时 -> 立刻停轮询，展示琥珀/红色告警 + 清除按钮
+          if (data.is_stale && !isTerminal(data.status)) {
+            setStaleInfo({
+              reason: data.stale_reason ?? 'Worker 心跳超时，疑似中断',
+              seconds: data.stale_seconds,
+              lastHeartbeat: data.progress?.updated_at ?? null,
+            });
             stopPolling();
-            // 闭环：批量研判完成 -> 刷新中栏列表与顶部 Tab 角标
-            onTaskFinished?.();
+            return;
+          }
+          setStaleInfo(null);
+
+          if (isTerminal(data.status)) {
+            finishTerminal(data);
             return;
           }
           schedulePoll(id);
         } catch (err) {
           if (!mountedRef.current || controller.signal.aborted) return;
-          if (err instanceof UploadApiError && (err.status === 403 || err.status === 404)) {
-            // 越权 / 任务不存在或已过期：停止轮询，明确提示
+          if (
+            err instanceof UploadApiError &&
+            (err.status === 401 || err.status === 403 || err.status === 404)
+          ) {
+            // 401（登录失效）/ 403（越权）/ 404（不存在或已过期）：停轮询 + 清无效缓存
             setError(
               err.status === 403
                 ? '无权查看该任务进度（任务归属其他租户）'
-                : '任务不存在或进度已过期（24 小时 TTL），请重新上传',
+                : err.status === 401
+                  ? '登录已失效，请重新登录'
+                  : '任务不存在或进度已过期（24 小时 TTL），请重新上传',
             );
-            storeTaskId(null);
+            clearActiveBatchTask(tenantRef.current);
             stopPolling();
             return;
           }
@@ -148,28 +210,31 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
           );
           schedulePoll(id);
         }
-      }, POLL_INTERVAL_MS);
+      }, immediate ? 0 : POLL_INTERVAL_MS);
     },
-    [stopPolling, onTaskFinished],
+    [stopPolling, finishTerminal],
   );
 
-  /** 启动对指定任务的轮询（上传成功后 / 刷新恢复时调用） */
+  /** 启动对指定任务的轮询（上传成功后 / 刷新恢复时调用；恢复时立即拉一次） */
   const startPolling = useCallback(
-    (id: string) => {
+    (id: string, immediate = false) => {
       stopPolling();
       setTaskId(id);
-      schedulePoll(id);
+      schedulePoll(id, immediate);
     },
     [schedulePoll, stopPolling],
   );
 
-  // 刷新恢复：localStorage 中的 active task 立即恢复轮询；卸载时清理定时器与在途请求
+  // 刷新恢复 / 组件挂载：读取当前租户 localStorage 活跃任务，立即恢复进度条并拉起轮询；
+  // 卸载 / 切换账号 / 登出时清理定时器与在途请求（Workspace 以 sessionId remount）。
   useEffect(() => {
     mountedRef.current = true;
-    const stored = readStoredTaskId();
+    const stored = readActiveBatchTask(tenantId);
     if (stored) {
-      setTaskId(stored);
-      schedulePoll(stored);
+      setTaskId(stored.taskId);
+      setTaskFilename(stored.filename);
+      // F5 刷新重新挂载：立刻恢复进度条展示并拉起 GET 轮询（首次请求 0ms 发出）
+      schedulePoll(stored.taskId, true);
     }
     return () => {
       mountedRef.current = false;
@@ -177,7 +242,7 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
       uploadAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [tenantId]);
 
   /** 文件选择统一校验：仅 .json、非空、<=50MB（后端仍做权威校验） */
   const acceptFile = useCallback((candidate: File | null) => {
@@ -209,6 +274,7 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
     setUploading(true);
     setError(null);
     setPollWarning(null);
+    setStaleInfo(null);
     setProgress(null);
     setTaskStatus(null);
     stopPolling();
@@ -216,8 +282,15 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
     uploadAbortRef.current = controller;
     try {
       const res: UploadSubmitResponse = await uploadSbomFile(file, controller.signal);
-      if (!mountedRef.current) return;
-      storeTaskId(res.task_id);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      // 202 后立即按租户隔离持久化，F5 强刷可无缝续接
+      storeActiveBatchTask({
+        taskId: res.task_id,
+        tenantId,
+        filename: file.name,
+        savedAt: new Date().toISOString(),
+      });
+      setTaskFilename(file.name);
       setTaskStatus(res.status);
       startPolling(res.task_id);
     } catch (err) {
@@ -229,27 +302,44 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
-      storeTaskId(null);
+      clearActiveBatchTask(tenantId);
     } finally {
       if (mountedRef.current) setUploading(false);
       uploadAbortRef.current = null;
     }
-  }, [file, uploading, startPolling, stopPolling]);
+  }, [file, uploading, startPolling, stopPolling, tenantId]);
+
+  /** 心跳超时 / 无效缓存后的「清除并重新上传」：清 localStorage + 停轮询 + 重置视图 */
+  const handleClearAndReupload = useCallback(() => {
+    clearActiveBatchTask(tenantId);
+    stopPolling();
+    setTaskId(null);
+    setTaskFilename(null);
+    setTaskStatus(null);
+    setProgress(null);
+    setStaleInfo(null);
+    setError(null);
+    setPollWarning(null);
+    setFile(null);
+    setFileError(null);
+    inputRef.current?.focus();
+  }, [tenantId, stopPolling]);
 
   const stage = progress?.stage ?? (taskId ? 'queued' : null);
   const percent = progress?.percent ?? 0;
   const status = taskStatus ?? (taskId ? 'QUEUED' : null);
   const badge = status ? STATUS_BADGE[status] : null;
   const activeIdx = stage ? STAGE_ORDER[stage] : -1;
-  const failed = status === 'FAILED' || status === 'FAILURE';
-  const done = status === 'COMPLETED';
+  const failed = status === 'FAILED' || status === 'FAILURE' || status === 'failed';
+  const done = status === 'COMPLETED' || status === 'completed' || status === 'succeeded';
+  const stale = staleInfo !== null;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-white">
       <div className="border-b border-slate-200 px-3 py-2">
         <h2 className="text-[13px] font-bold text-slate-800">批量 SBOM 上传与实时研判进度</h2>
         <p className="mt-0.5 text-[11px] text-slate-400">
-          Trivy JSON · 50MB 上限 · Celery 异步研判 · 600ms 实时进度
+          Trivy JSON · 50MB 上限 · Celery 异步研判 · F5 刷新自动续接
         </p>
       </div>
 
@@ -315,7 +405,12 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
 
         {/* 任务进度视图 */}
         {taskId && (
-          <div className="space-y-3 rounded-lg border border-slate-200 p-3">
+          <div
+            className={
+              'space-y-3 rounded-lg border p-3 ' +
+              (stale ? 'border-amber-400 bg-amber-50/40' : 'border-slate-200')
+            }
+          >
             {/* 顶部总进度条 + 状态徽章 */}
             <div className="flex items-center justify-between gap-2">
               <span className="truncate font-mono text-[10px] text-slate-400" title={taskId}>
@@ -323,15 +418,26 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
               </span>
               {badge && (
                 <span className={'shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ' + badge.cls}>
-                  {badge.label}
+                  {stale ? '心跳超时' : badge.label}
                 </span>
               )}
             </div>
+            {taskFilename && (
+              <div className="truncate font-mono text-[10px] text-slate-500" title={taskFilename}>
+                文件：{taskFilename}
+              </div>
+            )}
             <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
               <div
                 className={
                   'h-full rounded-full transition-all duration-500 ease-out ' +
-                  (failed ? 'bg-rose-500' : done ? 'bg-emerald-500' : 'bg-sky-500')
+                  (stale
+                    ? 'bg-amber-500'
+                    : failed
+                      ? 'bg-rose-500'
+                      : done
+                        ? 'bg-emerald-500'
+                        : 'bg-sky-500')
                 }
                 style={{ width: percent + '%' }}
                 role="progressbar"
@@ -342,17 +448,45 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
             </div>
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-slate-500">
-                {failed ? '批量研判失败' : (progress?.stage_label ?? '已接收文件，等待 Worker 调度')}
+                {stale
+                  ? '已停止轮询：Worker 心跳超时'
+                  : failed
+                    ? '批量研判失败'
+                    : (progress?.stage_label ?? '已接收文件，等待 Worker 调度')}
               </span>
               <span className="font-mono font-bold text-slate-700">{percent}%</span>
             </div>
 
+            {/* Day 19：心跳超时告警（琥珀/红色）+ 清除并重新上传 */}
+            {staleInfo && (
+              <div className="rounded border border-amber-400 bg-amber-50 px-2.5 py-2" role="alert">
+                <div className="text-[11px] font-bold text-amber-900">
+                  ⚠ 心跳超时告警
+                </div>
+                <div className="mt-1 text-[11px] leading-4 text-amber-800">
+                  {staleInfo.reason}
+                </div>
+                <div className="mt-1 font-mono text-[10px] text-amber-700">
+                  最后心跳：{formatHeartbeat(staleInfo.lastHeartbeat)}
+                  {staleInfo.seconds != null && (
+                    <span className="ml-2">已卡住 {staleInfo.seconds}s</span>
+                  )}
+                </div>
+                <button
+                  className="mt-2 w-full rounded border border-amber-500 bg-white px-2 py-1.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                  onClick={handleClearAndReupload}
+                >
+                  清除并重新上传
+                </button>
+              </div>
+            )}
+
             {/* 4 阶段步骤条 */}
             <ol className="flex items-start gap-1">
               {STAGES.map((s, i) => {
-                const isDone = done || (!failed && activeIdx > i);
-                const isActive = !done && !failed && activeIdx === i;
-                const isFailedHere = failed && activeIdx === i;
+                const isDone = done || (!failed && !stale && activeIdx > i);
+                const isActive = !done && !failed && !stale && activeIdx === i;
+                const isFailedHere = (failed || stale) && activeIdx === i;
                 return (
                   <li key={s.key} className="flex min-w-0 flex-1 flex-col items-center gap-1">
                     <div className="flex w-full items-center">
@@ -363,13 +497,15 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
                           (isDone
                             ? 'border-emerald-400 bg-emerald-500 text-white'
                             : isFailedHere
-                              ? 'border-rose-400 bg-rose-500 text-white'
+                              ? stale
+                                ? 'border-amber-400 bg-amber-500 text-white'
+                                : 'border-rose-400 bg-rose-500 text-white'
                               : isActive
                                 ? 'border-sky-500 bg-sky-500 text-white'
                                 : 'border-slate-300 bg-white text-slate-400')
                         }
                       >
-                        {isDone ? '✓' : isFailedHere ? '✕' : i + 1}
+                        {isDone ? '✓' : isFailedHere ? (stale ? '!' : '✕') : i + 1}
                       </span>
                       <span className={'h-0.5 flex-1 ' + (i === STAGES.length - 1 ? 'bg-transparent' : isDone ? 'bg-sky-300' : 'bg-slate-200')} />
                     </div>
@@ -416,9 +552,17 @@ export default function BatchUploadPanel({ onTaskFinished }: BatchUploadPanelPro
         {error && (
           <div className="rounded border border-rose-300 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700" role="alert">
             {error}
+            {(error.includes('过期') || error.includes('无权') || error.includes('失效')) && (
+              <button
+                className="mt-2 w-full rounded border border-rose-300 bg-white px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+                onClick={handleClearAndReupload}
+              >
+                清除并重新上传
+              </button>
+            )}
           </div>
         )}
-        {pollWarning && !error && (
+        {pollWarning && !error && !stale && (
           <div className="rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800" role="status">
             {pollWarning}
           </div>

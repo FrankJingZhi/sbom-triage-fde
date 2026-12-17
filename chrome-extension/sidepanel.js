@@ -1,4 +1,4 @@
-/* Day 18：侧边栏主逻辑（MV3 严格 CSP：无内联脚本、无内联事件；渲染统一 textContent）。
+/* Day 19：侧边栏主逻辑（MV3 严格 CSP：无内联脚本、无内联事件；渲染统一 textContent）。
  *
  * 后端契约唯一事实源：
  *   POST /api/auth/login  body {username, password}
@@ -37,7 +37,9 @@ const state = {
   session: null,          /* {access_token, username, role, tenant_id} */
   tickets: [],
   loadingTickets: false,
-  loggingIn: false
+  loggingIn: false,
+  backfillingId: null,    /* 正在回填的工单 id（同一时刻仅允许一个） */
+  backfillReceipts: {}    /* 工单 id -> {ok, filledFields, missingFields, message} */
 };
 
 const $ = (id) => document.getElementById(id);
@@ -81,6 +83,8 @@ function applySession(session) {
 }
 function clearTickets() {
   state.tickets = [];
+  state.backfillingId = null;
+  state.backfillReceipts = {};
   renderTickets();
 }
 
@@ -264,11 +268,21 @@ function renderTicketCard(t) {
   foot.className = 'ticket-foot';
   const backfill = document.createElement('button');
   backfill.type = 'button';
-  backfill.className = 'btn-backfill-placeholder';
-  backfill.disabled = true;
-  backfill.textContent = '自动回填（Day 19 开放）';
+  backfill.className = 'btn btn-backfill';
+  backfill.disabled = state.backfillingId !== null;
+  backfill.textContent = state.backfillingId === t.id ? '回填中……' : '一键回填到当前页';
+  backfill.addEventListener('click', () => backfillTicket(t));
   foot.appendChild(backfill);
   card.appendChild(foot);
+
+  const receipt = state.backfillReceipts[t.id];
+  if (receipt) {
+    const status = document.createElement('div');
+    status.className = 'backfill-status ' + (receipt.ok ? 'ok' : 'err');
+    status.setAttribute('role', 'status');
+    status.textContent = receipt.message;
+    card.appendChild(status);
+  }
 
   return card;
 }
@@ -279,6 +293,85 @@ function renderTickets(total) {
   $('sp-ticket-count').textContent = `共 ${n} 条`;
   $('sp-ticket-empty').hidden = state.tickets.length > 0;
   state.tickets.forEach((t) => list.appendChild(renderTicketCard(t)));
+}
+
+/* ---------- Day 19：一键回填（sendMessage + executeScript 兜底） ---------- */
+async function queryActiveTab() {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tabs && tabs[0] ? tabs[0] : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function sendTabMessage(tabId, message) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, message, (response) => {
+        const lastError = chrome.runtime.lastError; /* 消化“接收端不存在” */
+        resolve({ response, error: lastError ? lastError.message : null });
+      });
+    } catch (err) {
+      resolve({ response: null, error: err.message });
+    }
+  });
+}
+
+async function ensureContentScript(tab) {
+  const ping = await sendTabMessage(tab.id, { type: 'PING_LEGACY_PORTAL' });
+  /* 必须确认回填能力（backfill:true）：旧版 Day 18 脚本也能答 PING，
+   * 但对 SBOM_BACKFILL_TICKET 关闭端口（message port closed），需强制升级注入。 */
+  if (ping.response && ping.response.ok && ping.response.backfill === true) return true;
+  if (!chrome.scripting || !chrome.scripting.executeScript) return false;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+  } catch (_e) {
+    return false;
+  }
+  const retry = await sendTabMessage(tab.id, { type: 'PING_LEGACY_PORTAL' });
+  return Boolean(retry.response && retry.response.ok && retry.response.backfill === true);
+}
+
+async function backfillTicket(ticket) {
+  if (state.backfillingId !== null) return;
+  state.backfillingId = ticket.id;
+  renderTickets();
+  showError('');
+  showNotice('');
+  let receipt = null;
+  try {
+    const tab = await queryActiveTab();
+    if (!tab || !tab.id || !tab.url || !LEGACY_ORIGIN_RE.test(tab.url)) {
+      receipt = { ok: false, filledFields: [], missingFields: [], message: '当前标签页不是老旧漏洞平台（localhost/127.0.0.1:8090），请先打开靶场页面' };
+    } else if (!(await ensureContentScript(tab))) {
+      receipt = { ok: false, filledFields: [], missingFields: [], message: '无法注入内容脚本：请确认已打开 http://127.0.0.1:8090/ 且扩展拥有 scripting 权限，然后重试' };
+    } else {
+      let sent = await sendTabMessage(tab.id, { type: 'SBOM_BACKFILL_TICKET', payload: ticket });
+      /* 端口被旧监听器关闭 / 无结构化回执：强制重新注入后再试一次 */
+      if (sent.error || !sent.response || typeof sent.response.ok !== 'boolean') {
+        try {
+          await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+          sent = await sendTabMessage(tab.id, { type: 'SBOM_BACKFILL_TICKET', payload: ticket });
+        } catch (_e) { /* 保留首次错误 */ }
+      }
+      if (sent.error || !sent.response || typeof sent.response.ok !== 'boolean') {
+        receipt = {
+          ok: false, filledFields: [], missingFields: [],
+          message: '回填通道无响应：' + (sent.error || '内容脚本未返回结构化回执') +
+            '。请刷新靶场标签页（F5）后重试；若仍失败，请在 chrome://extensions 重新加载扩展。',
+        };
+      } else {
+        receipt = sent.response;
+      }
+    }
+  } catch (err) {
+    receipt = { ok: false, filledFields: [], missingFields: [], message: '回填失败：' + err.message };
+  } finally {
+    state.backfillReceipts[ticket.id] = receipt;
+    state.backfillingId = null;
+    renderTickets();
+  }
 }
 
 /* ---------- 当前标签页检测（PING_LEGACY_PORTAL） ---------- */

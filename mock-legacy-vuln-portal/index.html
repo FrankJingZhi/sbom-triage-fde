@@ -16,7 +16,7 @@
   <div class="crumb">当前位置：漏洞管理 &gt;&gt; 整改回填 &gt;&gt; 开源组件漏洞整改回填单</div>
 
   <div id="legacy-field-id-notice" class="id-notice" role="status">
-    <span class="id-notice-tag">【调试提示】本次页面加载生成的随机字段 ID（每次刷新全部变化，禁止依赖固定 ID 定位控件）：</span>
+    <span class="id-notice-tag">【调试提示】本次页面加载生成的随机字段 ID/name（每次刷新全部变化，禁止依赖固定 ID/name 定位控件）：</span>
     <span id="legacy-field-id-list" class="id-notice-list">生成中……</span>
   </div>
 
@@ -26,51 +26,51 @@
       <table class="form-table" cellspacing="0" cellpadding="4" border="0">
         <tbody>
           <tr>
-            <td class="lbl"><label data-field="cve_id">漏洞编号（CVE 编号）：<span class="req">*</span></label></td>
+            <td class="lbl"><label><span class="label-text">漏洞编号（CVE 编号）：</span><span class="req">*</span></label></td>
             <td>
-              <input type="text" data-field="cve_id" class="txt w260" maxlength="64" placeholder="例如：CVE-2021-44228">
+              <input type="text" class="txt w260" maxlength="64" placeholder="例如：CVE-2021-44228">
               <span class="hint">格式：CVE-年份-序号（大写）</span>
-              <div class="field-err" data-err="cve_id"></div>
+              <div class="field-err"></div>
             </td>
           </tr>
           <tr>
-            <td class="lbl"><label data-field="pkg_name">开源组件名称：<span class="req">*</span></label></td>
+            <td class="lbl"><label><span class="label-text">开源组件名称：</span><span class="req">*</span></label></td>
             <td>
-              <input type="text" data-field="pkg_name" class="txt w260" maxlength="128" placeholder="例如：lodash / axios / minimist">
-              <div class="field-err" data-err="pkg_name"></div>
+              <input type="text" class="txt w260" maxlength="128" placeholder="例如：lodash / axios / minimist">
+              <div class="field-err"></div>
             </td>
           </tr>
           <tr>
-            <td class="lbl"><label data-field="action">处置动作：<span class="req">*</span></label></td>
+            <td class="lbl"><label><span class="label-text">处置动作：</span><span class="req">*</span></label></td>
             <td>
-              <select data-field="action" class="sel w260">
+              <select class="sel w260">
                 <option value="">-- 请选择处置动作 --</option>
                 <option value="upgrade">版本升级</option>
                 <option value="exempt_vex">VEX 豁免</option>
-                <option value="mitigate">缓解措施</option>
+                <option value="mitigate">临时缓解</option>
               </select>
-              <div class="field-err" data-err="action"></div>
+              <div class="field-err"></div>
             </td>
           </tr>
           <tr>
-            <td class="lbl"><label data-field="target_version">目标修复版本：<span class="req" data-role="target-version-required" hidden>*</span></label></td>
+            <td class="lbl"><label><span class="label-text">目标修复版本：</span><span class="req target-required" hidden>*</span></label></td>
             <td>
-              <input type="text" data-field="target_version" class="txt w260" maxlength="64" placeholder="例如：4.17.21">
-              <span class="hint" data-role="target-version-hint">处置动作为“版本升级”时必填</span>
-              <div class="field-err" data-err="target_version"></div>
+              <input type="text" class="txt w260" maxlength="64" placeholder="例如：4.17.21">
+              <span class="hint target-hint">仅“版本升级”需要填写目标版本</span>
+              <div class="field-err"></div>
             </td>
           </tr>
           <tr>
-            <td class="lbl top"><label data-field="rationale">处置理由 / VEX 依据 / 缓解方案：<span class="req">*</span></label></td>
+            <td class="lbl top"><label><span class="label-text rationale-label">处置理由 / 依据：</span><span class="req">*</span></label></td>
             <td>
-              <textarea data-field="rationale" class="area" rows="4" cols="60" maxlength="2000" placeholder="必填：填写处置理由、VEX 豁免依据或补偿性缓解方案（不少于 10 个字符）"></textarea>
-              <div class="field-err" data-err="rationale"></div>
+              <textarea class="area" rows="4" cols="60" maxlength="2000" placeholder="必填：填写研判依据、VEX 豁免理由或补偿性缓解措施（不少于 10 个字符）"></textarea>
+              <div class="field-err"></div>
             </td>
           </tr>
           <tr>
             <td class="lbl"></td>
             <td class="btn-cell">
-              <button type="submit" id="legacy-submit-btn" class="btn">提交整改单</button>
+              <button type="submit" id="legacy-submit-btn" class="btn">提交工单</button>
               <button type="button" id="legacy-reset-btn" class="btn btn-plain">重 置</button>
               <span id="legacy-submit-status" class="submit-status" role="status"></span>
             </td>
@@ -98,6 +98,13 @@
         <tr id="legacy-ledger-empty"><td colspan="7" class="empty">暂无回填记录</td></tr>
       </tbody>
     </table>
+  </fieldset>
+
+  <fieldset class="form-box receipt-box">
+    <legend>已入库工单回执</legend>
+    <div id="legacy-receipt-list" class="receipt-list" aria-live="polite">
+      <p class="empty receipt-empty">暂无回执；提交成功后将在此追加卡片。</p>
+    </div>
   </fieldset>
 
   <div class="footer">本页面为纯前端模拟系统，全部数据仅存于当前页面内存，刷新即清空；不涉及任何真实企业内部数据。</div>

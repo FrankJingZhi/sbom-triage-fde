@@ -14,7 +14,9 @@
     去噪与单条异常隔离分支；
   - 单条异常隔离：每条漏洞独立 try/except + 独立 DB 会话，失败记入
     errors 并标记 manual_review/failed，绝不导致整批崩溃；
-  - 每处理完 1 条实时更新 Redis 进度（sbom:batch:{task_id}:progress，TTL 3600）。
+  - 每处理完 1 条实时更新 Redis 进度（sbom:batch:{task_id}:progress）：
+    Day 16 /batch TTL 3600；Day 17/19 /upload TTL 86400。每次写入均带
+    tenant_id 与 UTC ISO-8601 updated_at 心跳（供 GET /tasks 超时判定）。
 
 表/字段唯一事实源：backend/db/init.sql（本模块不新增任何列/表；
 研判结果本体经 Celery result backend + Redis 交付，落库经统一分流器：

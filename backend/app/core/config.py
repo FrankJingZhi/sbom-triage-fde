@@ -11,6 +11,10 @@ class Settings(BaseSettings):
         "postgresql+psycopg://postgres:postgres@127.0.0.1:5433/sbom_triage"
     )
 
+    # Day 19：批量任务心跳超时阈值（秒）。非终态任务 now - updated_at 超过该值
+    # 时 GET /api/triage/tasks/{task_id} 返回 is_stale=true；默认 90 秒。
+    batch_task_stale_seconds: int = 90
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

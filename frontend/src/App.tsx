@@ -9,7 +9,7 @@ import TriagePanel, { type TriageRequest } from './components/TriagePanel';
 import VulnPanel from './components/VulnPanel';
 import { API_BASE_URL, fetchHitlApprovals, fetchTickets } from './api/client';
 import { logout, restoreSession, useAuth, type AuthSession } from './lib/auth';
-import { readStoredTaskId } from './lib/batchTask';
+import { purgeLegacyGlobalTask, readActiveBatchTask } from './lib/batchTask';
 import type { ActiveSource, Citation, VulnItem } from './types/triage';
 
 /** 闭环：顶部轻量视图切换（研判工作台 / 待人工审批 / 正式工单结果） */
@@ -34,10 +34,13 @@ function Workspace({ session }: { session: AuthSession }) {
   const [selectedVuln, setSelectedVuln] = useState<VulnItem | null>(null);
   const [triageRequest, setTriageRequest] = useState<TriageRequest | null>(null);
   const [activeSource, setActiveSource] = useState<ActiveSource | null>(null);
-  // Day 17：批量上传抽屉开关（收起时面板卸载，轮询定时器/在途请求由 cleanup 清理）
-  // 刷新恢复：localStorage 有活跃任务（进行中或刚完成）时自动展开抽屉，
-  // 避免「刷新后进度条消失」——任务仍在 Worker 执行，面板挂载即恢复轮询。
-  const [batchOpen, setBatchOpen] = useState<boolean>(() => readStoredTaskId() !== null);
+  // Day 19：批量上传抽屉开关（收起时面板卸载，轮询定时器/在途请求由 cleanup 清理）
+  // 刷新恢复：当前租户 localStorage 有活跃任务时自动展开抽屉，
+  // 避免「F5 刷新后进度条消失」——任务仍在 Worker 执行，面板挂载即恢复轮询。
+  // key 按 tenantId 隔离（sbom_active_batch_task:${tenantId}），切换账号不串单。
+  const [batchOpen, setBatchOpen] = useState<boolean>(
+    () => readActiveBatchTask(session.user.tenant_id) !== null,
+  );
   const nonceRef = useRef(0);
 
   // 闭环：当前视图 + 数据刷新信号（批量完成 / 审批成功 / SSE 落库后自增，
@@ -47,6 +50,11 @@ function Workspace({ session }: { session: AuthSession }) {
   const [pendingCount, setPendingCount] = useState<number | null>(null);
   const [ticketCount, setTicketCount] = useState<number | null>(null);
   const bumpRefresh = useCallback(() => setRefreshNonce((n) => n + 1), []);
+
+  // Day 19：清理 Day 17 遗留的全局 localStorage key（无租户隔离，防串单）
+  useEffect(() => {
+    purgeLegacyGlobalTask();
+  }, []);
 
   // 顶部 Tab 角标：pending 待审数（琥珀）与已生效工单数（绿色），
   // 随 refreshNonce 实时重拉；组件卸载 / 会话切换时中止在途请求。
@@ -64,6 +72,15 @@ function Workspace({ session }: { session: AuthSession }) {
       });
     return () => controller.abort();
   }, [refreshNonce]);
+
+  // Day 19：批量面板收起（卸载）时若任务已到终态，localStorage 活跃记录已被清除；
+  // 此时补一次列表/角标刷新，避免用户在其它视图错过 onTaskFinished 信号。
+  useEffect(() => {
+    if (batchOpen) return;
+    if (readActiveBatchTask(session.user.tenant_id) === null) {
+      setRefreshNonce((n) => n + 1);
+    }
+  }, [batchOpen, session.user.tenant_id]);
 
   // Day 9：监听浏览器 online/offline，离线时顶部横幅提示（保留本地视图不清空）
   const [online, setOnline] = useState<boolean>(() =>
@@ -257,7 +274,7 @@ function Workspace({ session }: { session: AuthSession }) {
         {batchOpen && (
           <section className="w-[320px] shrink-0 border-l border-slate-200">
             <ErrorBoundary label="批量上传进度面板">
-              <BatchUploadPanel onTaskFinished={bumpRefresh} />
+              <BatchUploadPanel tenantId={session.user.tenant_id} onTaskFinished={bumpRefresh} />
             </ErrorBoundary>
           </section>
         )}
