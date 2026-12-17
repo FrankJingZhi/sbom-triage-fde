@@ -1,0 +1,80 @@
+/* 老旧政企内网风格：宋体、灰底、紧凑表格、传统 3D 边框控件 */
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #d4d0c8;
+  font: 12px/1.6 SimSun, "宋体", NSimSun, serif;
+  color: #000;
+}
+#portal-page { width: 860px; margin: 0 auto; padding: 0 0 16px; }
+.topbar {
+  background: #003399;
+  color: #fff;
+  padding: 6px 10px;
+  border-bottom: 2px solid #ffcc00;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.topbar-title { font-size: 15px; font-weight: bold; letter-spacing: 1px; }
+.topbar-meta { font-size: 11px; color: #cfe0ff; }
+.crumb { background: #ece9d8; border-bottom: 1px solid #aca899; padding: 3px 10px; color: #333; }
+.id-notice {
+  margin: 8px 10px;
+  padding: 6px 8px;
+  background: #ffffe1;
+  border: 1px solid #b8b870;
+  color: #6b5900;
+  word-break: break-all;
+}
+.id-notice-tag { font-weight: bold; }
+.id-notice-list { font-family: Consolas, "Courier New", monospace; font-size: 11px; }
+.form-box {
+  margin: 10px;
+  padding: 8px;
+  border: 2px groove #fff;
+  background: #ece9d8;
+}
+.form-box legend { font-weight: bold; padding: 0 6px; color: #003399; }
+.form-table { width: 100%; border-collapse: collapse; }
+.form-table td { vertical-align: middle; padding: 4px 6px; }
+.form-table td.lbl { width: 220px; text-align: right; white-space: nowrap; }
+.form-table td.lbl.top { vertical-align: top; padding-top: 8px; }
+.req { color: #c00; font-weight: bold; }
+.hint { color: #777; margin-left: 6px; }
+.txt, .sel, .area {
+  font: 12px SimSun, "宋体", serif;
+  border: 2px inset #fff;
+  background: #fff;
+  padding: 2px 3px;
+}
+.w260 { width: 260px; }
+.area { width: 480px; resize: vertical; }
+.field-err { color: #c00; min-height: 0; }
+.field-err:empty { display: none; }
+.invalid { background: #fff0f0; border-color: #c00; }
+.btn-cell { padding-top: 8px; }
+.btn {
+  font: 12px SimSun, "宋体", serif;
+  padding: 3px 18px;
+  border: 2px outset #fff;
+  background: #ece9d8;
+  cursor: pointer;
+}
+.btn:active { border-style: inset; }
+.btn-plain { margin-left: 8px; }
+.submit-status { margin-left: 10px; font-weight: bold; }
+.submit-status.ok { color: #006400; }
+.submit-status.err { color: #c00; }
+.ledger-box { margin-top: 14px; }
+.ledger-table { width: 100%; border-collapse: collapse; border-color: #aca899; background: #fff; }
+.ledger-table th {
+  background: #d6dff7;
+  border: 1px solid #8ca0d7;
+  font-weight: bold;
+  padding: 3px 4px;
+}
+.ledger-table td { border: 1px solid #b9c4e0; padding: 3px 4px; word-break: break-all; }
+.ledger-table tr:nth-child(even) td { background: #f4f7ff; }
+.ledger-table td.empty { text-align: center; color: #888; }
+.footer { margin: 12px 10px 0; color: #666; text-align: center; border-top: 1px solid #aca899; padding-top: 6px; }

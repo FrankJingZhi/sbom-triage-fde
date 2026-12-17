@@ -1,0 +1,412 @@
+/* Day 18：侧边栏主逻辑（MV3 严格 CSP：无内联脚本、无内联事件；渲染统一 textContent）。
+ *
+ * 后端契约唯一事实源：
+ *   POST /api/auth/login  body {username, password}
+ *        -> {access_token, token_type, user:{username, tenant_id, role, allowed_classifications}}
+ *   GET  /api/tickets?action=&approval_source=   Authorization: Bearer <token>
+ *        -> {items:[{id, tenant_id, cve_id, pkg_name, installed_version, action,
+ *                    target_version, rationale, approval_source, approved_by, created_at}], total}
+ *   严禁向 /api/tickets 传 tenant_id 等权限参数（后端 reject_forged_scope_params 一律 403）。
+ */
+'use strict';
+
+const DEFAULT_BASE_URL = 'http://127.0.0.1:8000';
+const STORAGE_KEY_BASE = 'sbom_fde_base_url';
+const STORAGE_KEY_SESSION = 'sbom_fde_session';
+const LEGACY_ORIGIN_RE = /^http:\/\/(127\.0\.0\.1|localhost):8090(\/|$)/;
+
+/* 内置演示账号（与 backend/app/auth.py _DEMO_USERS 严格一致，仅本地演示） */
+const DEMO_ACCOUNTS = {
+  dev_team_a: { username: 'dev_team_a', password: 'dev123456' },
+  sec_auditor: { username: 'sec_auditor', password: 'sec123456' }
+};
+
+const ACTION_META = {
+  upgrade: { label: '版本升级', cls: 'badge-act-upgrade' },
+  exempt_vex: { label: 'VEX 豁免', cls: 'badge-act-exempt' },
+  mitigate: { label: '缓解措施', cls: 'badge-act-mitigate' }
+};
+const SOURCE_META = {
+  auto_approved: { label: '自动放行', cls: 'badge-src-auto' },
+  human_approved: { label: '人工审批', cls: 'badge-src-human' }
+};
+const ROLE_LABELS = { dev_team_a: '研发团队', sec_auditor: '安全审计' };
+
+const state = {
+  baseUrl: DEFAULT_BASE_URL,
+  session: null,          /* {access_token, username, role, tenant_id} */
+  tickets: [],
+  loadingTickets: false,
+  loggingIn: false
+};
+
+const $ = (id) => document.getElementById(id);
+
+/* ---------- 基础 UI 工具（全部 textContent，杜绝 innerHTML） ---------- */
+function showError(message) {
+  const el = $('sp-error-banner');
+  el.textContent = message;
+  el.hidden = !message;
+}
+function showNotice(message) {
+  const el = $('sp-notice-banner');
+  el.textContent = message;
+  el.hidden = !message;
+}
+function setInlineStatus(id, message, isErr) {
+  const el = $(id);
+  el.textContent = message || '';
+  el.classList.toggle('err', Boolean(isErr));
+}
+
+/* ---------- 会话持久化 ---------- */
+async function persistSession(session) {
+  await chrome.storage.local.set({ [STORAGE_KEY_SESSION]: session });
+}
+async function clearSessionStorage() {
+  await chrome.storage.local.remove(STORAGE_KEY_SESSION);
+}
+function applySession(session) {
+  state.session = session;
+  const loggedIn = Boolean(session && session.access_token);
+  $('sp-login-section').hidden = loggedIn;
+  $('sp-session-section').hidden = !loggedIn;
+  if (loggedIn) {
+    const roleLabel = ROLE_LABELS[session.role] || session.role || '未知角色';
+    $('sp-identity-badge').textContent =
+      `${session.username} ｜ ${roleLabel}（${session.role}）｜ 租户 ${session.tenant_id}`;
+  } else {
+    $('sp-identity-badge').textContent = '未登录';
+  }
+}
+function clearTickets() {
+  state.tickets = [];
+  renderTickets();
+}
+
+/* ---------- 后端请求 ---------- */
+function apiUrl(path) {
+  return state.baseUrl.replace(/\/+$/, '') + path;
+}
+async function readErrorDetail(resp) {
+  try {
+    const body = await resp.json();
+    if (body && typeof body.detail === 'string') return body.detail;
+    if (body && body.detail != null) return JSON.stringify(body.detail);
+  } catch (_e) { /* 非 JSON 错误体，保留状态码描述 */ }
+  return '';
+}
+
+async function login(username, password) {
+  if (state.loggingIn) return;
+  state.loggingIn = true;
+  $('sp-login-submit').disabled = true;
+  setInlineStatus('sp-login-status', '登录中……', false);
+  showError('');
+  showNotice('');
+  try {
+    const resp = await fetch(apiUrl('/api/auth/login'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password })
+    });
+    if (!resp.ok) {
+      const detail = await readErrorDetail(resp);
+      if (resp.status === 401) {
+        setInlineStatus('sp-login-status', detail || '账号或密码错误', true);
+      } else {
+        setInlineStatus('sp-login-status', `登录失败（HTTP ${resp.status}）`, true);
+        showError(`登录接口异常：HTTP ${resp.status}${detail ? ' ｜ ' + detail : ''}`);
+      }
+      return;
+    }
+    const data = await resp.json();
+    const user = data.user || {};
+    const session = {
+      access_token: data.access_token,
+      username: user.username,
+      role: user.role,
+      tenant_id: user.tenant_id
+    };
+    await persistSession(session);
+    applySession(session);
+    setInlineStatus('sp-login-status', '', false);
+    $('sp-login-password').value = '';
+    await fetchTickets();
+  } catch (err) {
+    setInlineStatus('sp-login-status', '', false);
+    showError(`无法连接后端 ${state.baseUrl}：${err.message}。请确认后端已启动（npm run dev:backend）。`);
+  } finally {
+    state.loggingIn = false;
+    $('sp-login-submit').disabled = false;
+  }
+}
+
+async function handleUnauthorized() {
+  await clearSessionStorage();
+  applySession(null);
+  clearTickets();
+  showNotice('登录已过期，请重新登录');
+}
+
+async function fetchTickets() {
+  if (!state.session || !state.session.access_token || state.loadingTickets) return;
+  state.loadingTickets = true;
+  $('sp-refresh').disabled = true;
+  setInlineStatus('sp-ticket-status', '加载中……', false);
+  showError('');
+  showNotice('');
+  try {
+    const params = new URLSearchParams();
+    const action = $('sp-filter-action').value;
+    const source = $('sp-filter-source').value;
+    if (action) params.set('action', action);
+    if (source) params.set('approval_source', source);
+    const qs = params.toString();
+    const resp = await fetch(apiUrl('/api/tickets' + (qs ? '?' + qs : '')), {
+      headers: { Authorization: 'Bearer ' + state.session.access_token }
+    });
+    if (resp.status === 401) {
+      await handleUnauthorized();
+      setInlineStatus('sp-ticket-status', '', false);
+      return;
+    }
+    if (!resp.ok) {
+      const detail = await readErrorDetail(resp);
+      showError(`工单接口返回 HTTP ${resp.status}${detail ? ' ｜ ' + detail : ''}`);
+      setInlineStatus('sp-ticket-status', '', false);
+      return;
+    }
+    const data = await resp.json();
+    state.tickets = Array.isArray(data.items) ? data.items : [];
+    renderTickets(typeof data.total === 'number' ? data.total : state.tickets.length);
+    setInlineStatus('sp-ticket-status', '', false);
+  } catch (err) {
+    showError(`无法连接后端 ${state.baseUrl}：${err.message}。请确认后端已启动且 Base URL 正确。`);
+    setInlineStatus('sp-ticket-status', '', false);
+  } finally {
+    state.loadingTickets = false;
+    $('sp-refresh').disabled = false;
+  }
+}
+
+/* ---------- 工单渲染 ---------- */
+function makeBadge(text, cls) {
+  const span = document.createElement('span');
+  span.className = 'badge ' + cls;
+  span.textContent = text;
+  return span;
+}
+function formatTime(raw) {
+  if (!raw) return '—';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+function addField(dl, label, value) {
+  const dt = document.createElement('dt');
+  dt.textContent = label;
+  const dd = document.createElement('dd');
+  dd.textContent = value == null || value === '' ? '—' : String(value);
+  dl.appendChild(dt);
+  dl.appendChild(dd);
+}
+function renderTicketCard(t) {
+  const card = document.createElement('article');
+  card.className = 'ticket-card';
+
+  const head = document.createElement('div');
+  head.className = 'ticket-head';
+  const cve = document.createElement('span');
+  cve.className = 'ticket-cve';
+  cve.textContent = t.cve_id || '（无 CVE 编号）';
+  head.appendChild(cve);
+
+  const badges = document.createElement('div');
+  badges.className = 'badges';
+  const src = SOURCE_META[t.approval_source];
+  badges.appendChild(makeBadge(
+    src ? src.label : (t.approval_source || '未知来源'),
+    src ? src.cls : 'badge-src-unknown'
+  ));
+  const act = ACTION_META[t.action];
+  badges.appendChild(makeBadge(
+    act ? act.label : (t.action || '未知动作'),
+    act ? act.cls : 'badge-act-unknown'
+  ));
+  head.appendChild(badges);
+  card.appendChild(head);
+
+  const pkg = document.createElement('div');
+  pkg.className = 'ticket-pkg';
+  pkg.textContent = t.pkg_name || '—';
+  const ver = document.createElement('span');
+  ver.className = 'ver';
+  ver.textContent = ' @ ' + (t.installed_version || '未知版本');
+  pkg.appendChild(ver);
+  card.appendChild(pkg);
+
+  const dl = document.createElement('dl');
+  dl.className = 'ticket-fields';
+  addField(dl, '目标版本', t.target_version);
+  addField(dl, '审批来源', t.approval_source);
+  addField(dl, '审批人', t.approved_by);
+  addField(dl, '租户', t.tenant_id);
+  addField(dl, '创建时间', formatTime(t.created_at));
+  card.appendChild(dl);
+
+  const rationale = document.createElement('div');
+  rationale.className = 'ticket-rationale';
+  rationale.textContent = t.rationale || '—（暂无处置说明）';
+  card.appendChild(rationale);
+
+  const foot = document.createElement('div');
+  foot.className = 'ticket-foot';
+  const backfill = document.createElement('button');
+  backfill.type = 'button';
+  backfill.className = 'btn-backfill-placeholder';
+  backfill.disabled = true;
+  backfill.textContent = '自动回填（Day 19 开放）';
+  foot.appendChild(backfill);
+  card.appendChild(foot);
+
+  return card;
+}
+function renderTickets(total) {
+  const list = $('sp-ticket-list');
+  list.textContent = '';
+  const n = typeof total === 'number' ? total : state.tickets.length;
+  $('sp-ticket-count').textContent = `共 ${n} 条`;
+  $('sp-ticket-empty').hidden = state.tickets.length > 0;
+  state.tickets.forEach((t) => list.appendChild(renderTicketCard(t)));
+}
+
+/* ---------- 当前标签页检测（PING_LEGACY_PORTAL） ---------- */
+let detectSeq = 0;
+function setDetect(connected, text) {
+  $('sp-detect-dot').className = 'dot ' + (connected ? 'dot-on' : 'dot-off');
+  $('sp-detect-text').textContent = text;
+}
+function pingTab(tabId) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, { type: 'PING_LEGACY_PORTAL' }, (response) => {
+        /* 读取 lastError 消化“接收端不存在”等异常，避免未捕获错误 */
+        const lastError = chrome.runtime.lastError;
+        if (lastError || !response || response.ok !== true) {
+          resolve(null);
+        } else {
+          resolve(response);
+        }
+      });
+    } catch (_e) {
+      resolve(null);
+    }
+  });
+}
+async function detectCurrentTab() {
+  const seq = ++detectSeq;
+  let tab = null;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    tab = tabs && tabs[0];
+  } catch (_e) {
+    tab = null;
+  }
+  if (seq !== detectSeq) return; /* 已有更新的检测，丢弃本次结果 */
+  if (!tab || !tab.id || !tab.url || !LEGACY_ORIGIN_RE.test(tab.url)) {
+    setDetect(false, '当前非目标平台页面');
+    return;
+  }
+  const resp = await pingTab(tab.id);
+  if (seq !== detectSeq) return;
+  if (resp && resp.ok) {
+    setDetect(true, '已连接到老旧漏洞平台');
+  } else {
+    setDetect(false, '当前非目标平台页面');
+  }
+}
+
+/* ---------- 事件绑定与初始化 ---------- */
+function bindEvents() {
+  $('sp-login-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const username = $('sp-login-username').value.trim();
+    const password = $('sp-login-password').value;
+    if (!username || !password) {
+      setInlineStatus('sp-login-status', '请输入账号和密码', true);
+      return;
+    }
+    login(username, password);
+  });
+  $('sp-quick-dev').addEventListener('click', () => {
+    $('sp-login-username').value = DEMO_ACCOUNTS.dev_team_a.username;
+    $('sp-login-password').value = DEMO_ACCOUNTS.dev_team_a.password;
+    setInlineStatus('sp-login-status', '已填充 dev_team_a 演示账号', false);
+  });
+  $('sp-quick-sec').addEventListener('click', () => {
+    $('sp-login-username').value = DEMO_ACCOUNTS.sec_auditor.username;
+    $('sp-login-password').value = DEMO_ACCOUNTS.sec_auditor.password;
+    setInlineStatus('sp-login-status', '已填充 sec_auditor 演示账号', false);
+  });
+  $('sp-logout').addEventListener('click', async () => {
+    /* 退出：清空 chrome.storage.local（含 Base URL 配置）与内存工单列表 */
+    try { await chrome.storage.local.clear(); } catch (_e) { /* 忽略存储异常 */ }
+    state.baseUrl = DEFAULT_BASE_URL;
+    $('sp-base-url').value = DEFAULT_BASE_URL;
+    applySession(null);
+    clearTickets();
+    $('sp-login-username').value = '';
+    $('sp-login-password').value = '';
+    showNotice('');
+    showError('');
+    setInlineStatus('sp-login-status', '已退出登录', false);
+  });
+  $('sp-base-save').addEventListener('click', async () => {
+    const raw = $('sp-base-url').value.trim().replace(/\/+$/, '');
+    let parsed = null;
+    try { parsed = new URL(raw); } catch (_e) { parsed = null; }
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      showError('Base URL 不合法：请输入 http(s):// 开头的完整地址');
+      return;
+    }
+    state.baseUrl = raw;
+    $('sp-base-url').value = raw;
+    try { await chrome.storage.local.set({ [STORAGE_KEY_BASE]: raw }); } catch (_e) { /* 忽略 */ }
+    showError('');
+    if (state.session) await fetchTickets();
+  });
+  $('sp-refresh').addEventListener('click', () => fetchTickets());
+  $('sp-filter-action').addEventListener('change', () => fetchTickets());
+  $('sp-filter-source').addEventListener('change', () => fetchTickets());
+  $('sp-detect-retry').addEventListener('click', () => detectCurrentTab());
+
+  chrome.tabs.onActivated.addListener(() => detectCurrentTab());
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+    if (changeInfo.status === 'complete' || changeInfo.url) detectCurrentTab();
+  });
+}
+
+async function init() {
+  bindEvents();
+  try {
+    const stored = await chrome.storage.local.get([STORAGE_KEY_BASE, STORAGE_KEY_SESSION]);
+    if (typeof stored[STORAGE_KEY_BASE] === 'string' && stored[STORAGE_KEY_BASE]) {
+      state.baseUrl = stored[STORAGE_KEY_BASE];
+    }
+    const session = stored[STORAGE_KEY_SESSION];
+    if (session && session.access_token) {
+      applySession(session);
+    } else {
+      applySession(null);
+    }
+  } catch (_e) {
+    applySession(null);
+  }
+  $('sp-base-url').value = state.baseUrl;
+  renderTickets(0);
+  detectCurrentTab();
+  if (state.session) fetchTickets();
+}
+
+document.addEventListener('DOMContentLoaded', init);

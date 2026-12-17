@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SBOM Triage FDE 工单助手</title>
+<link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+<header class="sp-header">
+  <div class="sp-title-row">
+    <span class="sp-title">SBOM 工单助手</span>
+    <span class="sp-day">Day 18</span>
+  </div>
+  <div class="sp-base-row">
+    <label for="sp-base-url">后端 Base URL</label>
+    <input id="sp-base-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:8000">
+    <button id="sp-base-save" type="button" class="btn btn-small">保存</button>
+  </div>
+  <div class="sp-detect-row">
+    <span id="sp-detect-dot" class="dot dot-off"></span>
+    <span id="sp-detect-text">检测中……</span>
+    <button id="sp-detect-retry" type="button" class="btn btn-small btn-ghost">重新检测</button>
+  </div>
+  <div id="sp-error-banner" class="banner banner-err" role="alert" hidden></div>
+  <div id="sp-notice-banner" class="banner banner-warn" role="status" hidden></div>
+</header>
+
+<section id="sp-login-section" class="sp-section">
+  <h2 class="sp-h2">登录（复用后端真实 JWT 接口 /api/auth/login）</h2>
+  <form id="sp-login-form" autocomplete="off">
+    <div class="form-row">
+      <label for="sp-login-username">账号</label>
+      <input id="sp-login-username" type="text" spellcheck="false" placeholder="dev_team_a / sec_auditor">
+    </div>
+    <div class="form-row">
+      <label for="sp-login-password">密码</label>
+      <input id="sp-login-password" type="password">
+    </div>
+    <div class="quick-row">
+      <span class="quick-label">测试账号快捷填充：</span>
+      <button type="button" id="sp-quick-dev" class="btn btn-small">dev_team_a（研发）</button>
+      <button type="button" id="sp-quick-sec" class="btn btn-small">sec_auditor（审计）</button>
+    </div>
+    <div class="form-row">
+      <button type="submit" id="sp-login-submit" class="btn btn-primary">登 录</button>
+      <span id="sp-login-status" class="inline-status"></span>
+    </div>
+  </form>
+  <p class="sp-tip">快捷填充仅写入本地演示账号（backend/app/auth.py 内置），密码不会持久化。</p>
+</section>
+
+<section id="sp-session-section" class="sp-section" hidden>
+  <div class="session-row">
+    <span id="sp-identity-badge" class="identity-badge">未登录</span>
+    <button id="sp-logout" type="button" class="btn btn-small btn-danger">退出登录</button>
+  </div>
+
+  <div class="filter-row">
+    <label for="sp-filter-action">动作</label>
+    <select id="sp-filter-action">
+      <option value="">全部</option>
+      <option value="upgrade">upgrade（版本升级）</option>
+      <option value="exempt_vex">exempt_vex（VEX 豁免）</option>
+      <option value="mitigate">mitigate（缓解措施）</option>
+    </select>
+  </div>
+  <div class="filter-row">
+    <label for="sp-filter-source">审批来源</label>
+    <select id="sp-filter-source">
+      <option value="">全部</option>
+      <option value="human_approved">human_approved（人工审批）</option>
+      <option value="auto_approved">auto_approved（自动放行）</option>
+    </select>
+  </div>
+  <div class="filter-row">
+    <button id="sp-refresh" type="button" class="btn btn-primary btn-small">刷新工单</button>
+    <span id="sp-ticket-count" class="ticket-count">共 0 条</span>
+    <span id="sp-ticket-status" class="inline-status"></span>
+  </div>
+
+  <div id="sp-ticket-list" class="ticket-list"></div>
+  <div id="sp-ticket-empty" class="ticket-empty" hidden>当前筛选条件下暂无工单。</div>
+</section>
+
+<footer class="sp-footer">仅连接本地演示后端（127.0.0.1 / localhost）；数据均为公开开源组件模拟数据。</footer>
+<script src="sidepanel.js"></script>
+</body>
+</html>

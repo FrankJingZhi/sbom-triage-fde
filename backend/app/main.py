@@ -5,6 +5,7 @@
 """
 
 import logging
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -13,7 +14,9 @@ from dotenv import load_dotenv
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 for _env_path in (_REPO_ROOT / ".env", _REPO_ROOT / "backend" / ".env"):
     if _env_path.is_file():
-        load_dotenv(_env_path, encoding="utf-8", override=False)
+        # override=True：.env 为唯一事实源，避免进程残留环境变量（如测试重载）
+        # 导致 CHROME_EXTENSION_ORIGIN 等安全配置与 .env 漂移
+        load_dotenv(_env_path, encoding="utf-8", override=True)
 
 # --- Day 10：应用日志引导 ---------------------------------------------------
 # uvicorn 启动时只配置 uvicorn.* 自身的 logger，root 无 handler 且默认 WARNING，
@@ -41,12 +44,22 @@ from app.api.vulns import router as vulns_router  # noqa: E402
 app = FastAPI(title="SBOM Triage FDE API")
 
 # Day 5：前端开发源 CORS（Vite 默认 5173 端口），放行常用方法与 Header
+# Day 18：Chrome 扩展源收紧为精确白名单——从环境变量 CHROME_EXTENSION_ORIGIN
+# 读取（支持逗号分隔多个扩展源，空项自动忽略），逐一精确追加到 allow_origins；
+# 不再使用宽泛的 allow_origin_regex 放行任意 chrome-extension://<id>。
+# 其余安全策略保持不变（allow_credentials=False，无 Cookie 凭据跨源）。
+_allow_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+_allow_origins += [
+    origin.strip()
+    for origin in os.getenv("CHROME_EXTENSION_ORIGIN", "").split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=_allow_origins,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -7,3 +7,4 @@ backend/reports/
 backend/scripts/*_report.json
 # Day 17 批量上传临时文件（任务 finally 清理；此处兜底不入库）
 backend/tmp/
+.secrets/
