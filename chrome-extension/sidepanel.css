@@ -82,6 +82,8 @@ body {
 .ticket-fields { margin: 6px 0 0; display: grid; grid-template-columns: 74px 1fr; row-gap: 3px; column-gap: 6px; }
 .ticket-fields dt { font-size: 11px; color: #9ca3af; }
 .ticket-fields dd { margin: 0; font-size: 12px; color: #374151; word-break: break-all; }
+/* Day 20：target_version 整行联动区域（保持原 grid 两列布局） */
+.field-row-zone { display: grid; grid-template-columns: 74px 1fr; column-gap: 6px; grid-column: 1 / -1; }
 .ticket-rationale {
   margin-top: 6px; padding: 6px 8px; background: #f9fafb; border-left: 3px solid #d1d5db;
   font-size: 12px; color: #4b5563; white-space: pre-wrap; word-break: break-all;
@@ -99,4 +101,15 @@ body {
 }
 .backfill-status.ok { background: #dcfce7; color: #15803d; border: 1px solid #86efac; }
 .backfill-status.err { background: #fef2f2; color: #b91c1c; border: 1px solid #fca5a5; }
+/* Day 20：字段悬停联动区域——细微悬停视觉反馈（cursor / 背景态），不改动原有排版 */
+.hl-zone { cursor: pointer; border-radius: 4px; transition: background-color 120ms ease, box-shadow 120ms ease; }
+.hl-zone:hover { background-color: #eff6ff; box-shadow: inset 0 0 0 1px #bfdbfe; }
+.ticket-cve-zone { padding: 0 3px; margin: 0 -3px; }
+.ticket-action-zone { padding: 0 2px; margin: 0 -2px; display: inline-flex; }
+.ticket-pkg-zone { margin-top: 2px; padding: 1px 3px; }
+.ticket-pkg-zone .ticket-pkg { margin-top: 0; }
+.ticket-rationale-zone { margin-top: 6px; }
+.ticket-rationale-zone .ticket-rationale { margin-top: 0; }
+.highlight-status-row { min-height: 16px; margin: 2px 0 0; }
+.highlight-status-row .inline-status { font-size: 11px; }
 .sp-footer { padding: 10px 12px; font-size: 10px; color: #9ca3af; border-top: 1px solid #e5e7eb; }

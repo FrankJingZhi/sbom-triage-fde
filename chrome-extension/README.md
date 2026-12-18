@@ -1,4 +1,4 @@
-# SBOM Triage FDE 侧边栏插件（Day 19 交付）
+# SBOM Triage FDE 侧边栏插件（Day 20 交付）
 
 Chrome Manifest V3，纯原生 HTML/CSS/JS，零构建。
 
@@ -26,3 +26,35 @@ Chrome Manifest V3，纯原生 HTML/CSS/JS，零构建。
 - content script 无语义锚点定位（label/th/行文本 + htmlFor/closest/兄弟节点），原生 setter + input/change/blur；
   先填处置动作等一个渲染帧，再填其余字段；exempt_vex/mitigate 清空目标版本。
 - MV3 CSP：无内联脚本/事件属性，全部文本经 `textContent` 渲染。
+
+## Day 20：跨页面工单字段悬停高亮联动
+- 统一 5 字段定位器 `locateFieldByKey(fieldKey, action)`（content.js，与 Day 19 回填共用
+  `locateFields()` 语义锚点，单一事实源，严禁依赖随机 id/name）：
+  `cve_id / pkg_name / action / target_version / rationale`；
+  隐藏（含 exempt_vex/mitigate 禁用的目标版本）或不存在时安全返回
+  `{ ok:false, reason:"field_hidden" | "field_not_found" }`，绝不抛 TypeError；
+  rationale 按页面激活动作（优先）或工单 action 精准映射到可见文本域。
+- 消息协议（Side Panel → Content Script）：
+  - 高亮 `{ type:"SBOM_HIGHLIGHT_FIELD", fieldKey, ticketId, action, label, seq }`
+  - 清除 `{ type:"SBOM_CLEAR_HIGHLIGHT", seq }`
+  - 侧边栏自增 seq + 40ms 防抖 + 同字段去重；content script 记录 lastSeq 丢弃过期旧序号。
+  - 发送前 `chrome.tabs.query({active:true,currentWindow:true})`；非靶场页/受限页/未注入
+    （Receiving end does not exist）一律静默降级，状态栏温和提示一次，控制台零 Uncaught Error。
+- 非侵入式高亮：样式表 `#sbom-fde-highlight-style`（幂等注入）+ 类 `.sbom-fde-field-highlight`
+  （outline / box-shadow / transition），严禁改写目标元素行内样式；高亮前先 `clearHighlight()`
+  （任意时刻至多 1 个高亮框）；仅元素不在视口内时
+  `scrollIntoView({behavior:"smooth",block:"center",inline:"nearest"})`；
+  悬浮徽章 `data-sbom-fde-badge="true"` 标注联动字段中文名，清除时同步销毁。
+- 侧边栏 5 字段区域均标注 `data-highlight-field="<fieldKey>"`（pointerenter/pointerleave +
+  cursor/背景态反馈）；全出口强制清除：离开字段 / 离开工单列表 / 离开整个侧边栏
+  （document.documentElement）/ window.blur / visibilitychange / 切换工单 / 切换筛选 /
+  退出登录 / 刷新列表 / 切换标签页；content script 在 beforeunload / pagehide 兜底清理。
+- PING 回执新增 `highlight:true` 能力标记（`backfill:true` 保留，Day 19 升级注入逻辑不变）。
+
+## 验证
+- 静态 + 逻辑契约校验（标准库，显式 UTF-8）：
+  `uv --project backend run python scripts/verify_day20_extension.py`
+- Day 19 真实浏览器回归（回填三类动作 + 受控校验 + 随机 ID）：
+  `node scripts/verify_day19_dom.mjs`
+- Day 20 真实浏览器验收（高亮/清除/seq 乱序/零残留/滚动/徽章）：
+  `node scripts/verify_day20_dom.mjs`
