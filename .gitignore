@@ -8,3 +8,7 @@ backend/scripts/*_report.json
 # Day 17 批量上传临时文件（任务 finally 清理；此处兜底不入库）
 backend/tmp/
 .secrets/
+# whistle 抓包本地产物（CA 混合证书、调试浏览器配置），不入库
+.whistle/
+# macOS 目录显示配置，不入库
+.DS_Store

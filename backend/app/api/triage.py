@@ -109,6 +109,7 @@ def triage_structured_stream(
         stream_structured_triage(
             vuln, req.top_k, req.question,
             chaos_mode=chaos_mode, request=request, scope=scope,
+            username=current_user.username,
         ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,

@@ -48,6 +48,7 @@ from app.services.triage import (
     _sse_frame,
 )
 from app.services.triage_guardrail import GuardedTriageOutcome, run_guarded_triage
+from app.observability.triage_observer import GuardedRunObserver, SseTriageObserver
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +66,18 @@ def _run_guarded_sync(
     top_k: int,
     scope: AccessScope | None = None,
     sanitizer: RequestSanitizer | None = None,
+    observer: GuardedRunObserver | None = None,
 ) -> GuardedTriageOutcome:
     """同步执行 Day 7 护栏结构化研判（独立会话），供线程池调用。
 
     Day 12：scope 为用户权限范围，检索/回查 SQL 强制租户/密级硬过滤。
     Day 13：sanitizer 为请求级脱敏器，透传给护栏链路在外发前统一脱敏。
+    Day 21：observer 为可选领域观测句柄（无侵入，默认 None 零开销）。
     """
     with SessionLocal() as session:
         return run_guarded_triage(
-            session, vuln, question, top_k, scope=scope, sanitizer=sanitizer
+            session, vuln, question, top_k, scope=scope, sanitizer=sanitizer,
+            observer=observer,
         )
 
 
@@ -141,6 +145,7 @@ async def _stream_structured_frames(
     chaos_mode: str | None,
     request: Request | None = None,
     scope: AccessScope | None = None,
+    obs: SseTriageObserver | None = None,
 ) -> AsyncIterator[str]:
     """内部帧生成器：meta -> citations -> sources -> (redaction_audit)
     -> triage_result -> (hitl_pending) -> done。
@@ -172,22 +177,29 @@ async def _stream_structured_frames(
             "denoise_hint": _DENOISE_HINTS.get(dep_scope, _DEFAULT_DENOISE_HINT),
         },
     )
-
     # Day 9：初始事件推完后的可控中途故障注入（开关关闭时 chaos_mode 恒为 None）
     maybe_raise_mid_stream(chaos_mode)
 
     # Day 10：客户端已断开（前端停止生成）-> 优雅断流，不再执行结构化研判
     if await _client_disconnected(request):
         logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
+        if obs is not None:
+            obs.mark_aborted()
         return
 
     # 2. Day 7 护栏结构化研判（含低相似度短路 + 离线版本硬校验），放入线程池
+    # Day 21：obs.guarded_observer() 无侵入透传（检索/LLM/版本校验语义事件）
     try:
         outcome = await asyncio.to_thread(
-            _run_guarded_sync, vuln, question, top_k, scope, sanitizer
+            _run_guarded_sync, vuln, question, top_k, scope, sanitizer,
+            obs.guarded_observer() if obs is not None else None,
         )
+        if obs is not None:
+            obs.record_triage_outcome(outcome)
     except Exception as exc:
         logger.exception("结构化研判执行失败 cve_id=%s", vuln.get("cve_id"))
+        if obs is not None:
+            obs.record_error()
         yield _sse_frame("error", {"message": f"结构化研判失败：{_safe_error_message(exc)}"})
         yield _sse_frame(
             "done",
@@ -199,6 +211,8 @@ async def _stream_structured_frames(
     # Day 10：结构化研判完成后探测断连，客户端已停止则不再推帧/写挂起
     if await _client_disconnected(request):
         logger.info("SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id"))
+        if obs is not None:
+            obs.mark_aborted()
         return
 
     citations = _strip_citations(outcome.citations)
@@ -235,6 +249,8 @@ async def _stream_structured_frames(
     )
 
     result = outcome.result
+    if obs is not None:
+        obs.mark_first_result()
     yield _sse_frame(
         "triage_result",
         {
@@ -268,8 +284,12 @@ async def _stream_structured_frames(
             _dispatch_sync, result, vuln, proposal,
             round(outcome.max_similarity, 6), scope,
         )
+        if obs is not None:
+            obs.record_dispatch(dispatch)
     except Exception as exc:
         logger.exception("双轨分流入库失败 cve_id=%s", vuln.get("cve_id"))
+        if obs is not None:
+            obs.record_dispatch_error()
         yield _sse_frame("error", {"message": f"HITL 挂起入库失败：{_safe_error_message(exc)}"})
         yield _sse_frame(
             "done",
@@ -333,6 +353,7 @@ async def stream_structured_triage(
     chaos_mode: str | None = None,
     request: Request | None = None,
     scope: AccessScope | None = None,
+    username: str | None = None,
 ) -> AsyncIterator[str]:
     """Day 9：最外层统一兜底的结构化 SSE 生成器。
 
@@ -342,40 +363,52 @@ async def stream_structured_triage(
       3. 推送 done 帧后正常结束生成器，释放连接，绝不卡死。
     """
     started = time.perf_counter()
-    try:
-        async for frame in _stream_structured_frames(
-            vuln, top_k, question, chaos_mode, request=request, scope=scope
-        ):
-            yield frame
-    except asyncio.CancelledError:
-        # Day 10：客户端断开导致服务端任务被取消：INFO 简洁收尾，绝不刷异常堆栈
-        logger.info(
-            "SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id")
-        )
-        return
-    except Exception:
-        logger.exception(
-            "结构化 SSE 流中途异常 cve_id=%s chaos_mode=%s",
-            vuln.get("cve_id"), chaos_mode,
-        )
-        yield _sse_frame(
-            "error",
-            {
-                "code": (
-                    CHAOS_MID_STREAM_CODE
-                    if chaos_mode == "mid_stream_error"
-                    else "STREAM_INTERNAL_ERROR"
-                ),
-                "message": "服务端流式处理异常，已安全中断，可重新发起研判",
-                "retryable": True,
-            },
-        )
-        yield _sse_frame(
-            "done",
-            {
-                "citation_count": 0,
-                "model": os.getenv("LLM_MODEL", ""),
-                "hitl_required": False,
-                "elapsed_ms": int((time.perf_counter() - started) * 1000),
-            },
-        )
+    # Day 21 重构：领域观察者收口全部观测细节（Trace/终态），
+    # 业务层只上报语义事件；CancelledError/GeneratorExit 由观察者标 aborted。
+    scope_tenant = getattr(scope, "tenant_id", None) or str(vuln.get("tenant_id") or "shared")
+    async with SseTriageObserver(
+        vuln=vuln, top_k=top_k, question=question,
+        tenant_id=scope_tenant,
+        username=username or getattr(scope, "role", None),
+        chaos_mode=chaos_mode,
+    ) as obs:
+        try:
+            async for frame in _stream_structured_frames(
+                vuln, top_k, question, chaos_mode, request=request, scope=scope,
+                obs=obs,
+            ):
+                yield frame
+        except asyncio.CancelledError:
+            # Day 10：客户端断开导致服务端任务被取消：INFO 简洁收尾，绝不刷异常堆栈
+            logger.info(
+                "SSE client disconnected, aborting stream (cve_id=%s)", vuln.get("cve_id")
+            )
+            obs.mark_aborted()
+            return
+        except Exception:
+            logger.exception(
+                "结构化 SSE 流中途异常 cve_id=%s chaos_mode=%s",
+                vuln.get("cve_id"), chaos_mode,
+            )
+            obs.record_error()
+            yield _sse_frame(
+                "error",
+                {
+                    "code": (
+                        CHAOS_MID_STREAM_CODE
+                        if chaos_mode == "mid_stream_error"
+                        else "STREAM_INTERNAL_ERROR"
+                    ),
+                    "message": "服务端流式处理异常，已安全中断，可重新发起研判",
+                    "retryable": True,
+                },
+            )
+            yield _sse_frame(
+                "done",
+                {
+                    "citation_count": 0,
+                    "model": os.getenv("LLM_MODEL", ""),
+                    "hitl_required": False,
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                },
+            )

@@ -1,0 +1,29 @@
+# SBOM 研判工作台 —— Whistle 项目规则（可选，但建议启用）
+#
+# 用法：Whistle 客户端 Rules 面板新建分组（建议命名 sbom-triage），整段粘贴并勾选启用。
+#
+# 注意：本项目全部是本机直连服务，不配任何规则也能抓到包。
+#       本文件唯一作用是给五条链路各加一个响应头标记 x-whistle-scope，
+#       方便在 Network 里按 scope 区分；不改写 body、不重定向、不影响业务行为。
+
+# 1. 前端页面与 Vite 模块
+localhost:5173 resHeaders://x-whistle-scope=sbom-frontend
+
+# 2. 后端 API（含 /api/v1/triage/stream 的 SSE 流）
+127.0.0.1:8000 resHeaders://x-whistle-scope=sbom-api
+
+# 3. LLM 网关：研判主链路，可看 prompt 与模型返回体
+llmapi.isrc.ac.cn resHeaders://x-whistle-scope=sbom-llm
+
+# 4. Embedding 服务：向量化链路
+api.siliconflow.cn resHeaders://x-whistle-scope=sbom-embedding
+
+# 5. Langfuse 可观测上报（本机 3001，HTTP）
+localhost:3001 resHeaders://x-whistle-scope=sbom-langfuse
+
+# ---- 降噪 ----
+# 不要用 ignore:// 隐藏 Vite HMR：那个指令是「忽略规则匹配」，不是隐藏 Network 记录。
+# 正确做法是在 Network 底部过滤框输入排除条件，例如：
+#   -/sockjs-node
+# 或只看某条链路：
+#   x-whistle-scope=sbom-llm

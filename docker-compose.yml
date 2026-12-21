@@ -1,9 +1,12 @@
 # Day 1 基础设施：PostgreSQL 16 + pgvector
 # 首次启动时自动执行 backend/db/init.sql 建表（仅数据卷为空时触发）
+# Day 16 补账：Redis 7（Celery broker/result backend + 批量进度存储），
+# 此前为手工 docker run 的 sbom-redis，现收编进编排统一生命周期。
 services:
   db:
     image: pgvector/pgvector:pg16
     container_name: sbom-pg
+    restart: unless-stopped
     ports:
       # 宿主 5432 已被本机 postgresql-x64-18 服务占用，改用 5433
       - "5433:5432"
@@ -21,5 +24,23 @@ services:
       retries: 10
       start_period: 10s
 
+  redis:
+    image: redis:7-alpine
+    container_name: sbom-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    # appendonly：Celery 队列/结果与批量进度在容器重启后不丢
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
 volumes:
   pgdata:
+  redisdata:

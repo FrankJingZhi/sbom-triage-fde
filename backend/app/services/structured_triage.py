@@ -89,6 +89,7 @@ def run_structured_triage(
     validation_context: dict | None = None,
     retry_hook=None,
     sanitizer: RequestSanitizer | None = None,
+    trace_collector=None,
 ) -> VulnTriageResult:
     """调用 LLM 网关做结构化研判，返回通过全部硬校验的 VulnTriageResult。
 
@@ -107,6 +108,13 @@ def run_structured_triage(
         创建独立实例，保证任何结构化调用外发前都经过脱敏；
       - 真正发起 API 请求前打印 [SANITIZER_OUTBOUND] 完整外发 messages；
       - LLM 输出（含 rationale 中回显的占位符）返回前统一本地还原。
+
+    Day 21 扩展（无侵入可观测，默认关闭）：
+      - trace_collector：LLM attempt 观察者（可选，observability 领域对象）。传入时把
+        Instructor hooks（completion:kwargs / completion:response /
+        parse:error）挂到收集器，逐次 attempt 上报 Generation / 整体响应时延 /
+        usage / 版本校验 Span；不传时行为与 Day 6-20 完全一致，零额外开销。
+        收集器所有回调 Fail-Open，观测失败绝不影响重试链路。
     """
     model = os.getenv("LLM_MODEL", "")
     if not model:
@@ -148,6 +156,14 @@ def run_structured_triage(
         )
 
     client.hooks.on("parse:error", _on_parse_error)
+    # Day 21：可选 Langfuse 观测收集器（无侵入挂载，Fail-Open）
+    if trace_collector is not None:
+        try:
+            client.hooks.on("completion:kwargs", trace_collector.on_completion_kwargs)
+            client.hooks.on("completion:response", trace_collector.on_completion_response)
+            client.hooks.on("parse:error", trace_collector.on_parse_error)
+        except Exception:  # noqa: BLE001 —— 观测挂载失败绝不影响研判
+            logger.debug("[LANGFUSE] hooks 挂载失败（已忽略）", exc_info=True)
     user_prompt = (
         f"【漏洞信息】\n{vuln_context}\n\n"
         f"【合规条款（含 parent_id）】\n{compliance_context}\n\n"

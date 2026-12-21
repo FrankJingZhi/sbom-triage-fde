@@ -43,6 +43,11 @@ from app.api.vulns import router as vulns_router  # noqa: E402
 
 app = FastAPI(title="SBOM Triage FDE API")
 
+# Day 21：可观测性关停有界冲刷（引导层一行，业务零感知）
+from app.observability import install_fastapi_shutdown  # noqa: E402
+
+install_fastapi_shutdown(app)
+
 # Day 5：前端开发源 CORS（Vite 默认 5173 端口），放行常用方法与 Header
 # Day 18：Chrome 扩展源收紧为精确白名单——从环境变量 CHROME_EXTENSION_ORIGIN
 # 读取（支持逗号分隔多个扩展源，空项自动忽略），逐一精确追加到 allow_origins；

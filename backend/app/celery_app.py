@@ -22,7 +22,7 @@ import os
 from pathlib import Path
 
 from celery import Celery
-from celery.signals import worker_process_init
+from celery.signals import worker_process_init, worker_shutdown
 from dotenv import load_dotenv
 
 # --- 环境引导：与 app.main 一致，兼容从仓库根目录或 backend 目录启动 ---------
@@ -71,7 +71,18 @@ def _dispose_inherited_db_pool(**_kwargs) -> None:
     threads 池不触发本信号，模块级惰性单例天然线程安全。
     """
     from app.db.session import engine
+    from app.observability.langfuse_client import reset_langfuse
     from app.services.batch_progress import reset_redis_client
 
     engine.dispose()
     reset_redis_client()
+    # Day 21：Langfuse 上报线程同样不可跨 fork 复用，子进程按需重建
+    reset_langfuse()
+
+
+@worker_shutdown.connect
+def _flush_observability_on_worker_shutdown(**_kwargs) -> None:
+    """Day 21：Worker 关停前做有界 flush，超时也保证退出（Fail-Open）。"""
+    from app.observability import flush_observability
+
+    flush_observability()

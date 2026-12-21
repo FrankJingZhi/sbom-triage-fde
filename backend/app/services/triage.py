@@ -450,7 +450,8 @@ async def _stream_triage_frames(
     # 2. 合规向量检索：Embedding 与 SQL 均为同步实现，放入线程池避免阻塞事件循环
     citations: list[dict[str, Any]] = []
     try:
-        query = build_query(vuln, question)
+        # Embedding 也是公网外发边界；与后续 Prompt 共用请求级映射。
+        query = sanitizer.sanitize(build_query(vuln, question))
         client = get_embedding_client()
         query_vec = await asyncio.to_thread(client.embed_query, query)
         # 本地维度断言：与 compliance_children.embedding vector(1024) 严格一致

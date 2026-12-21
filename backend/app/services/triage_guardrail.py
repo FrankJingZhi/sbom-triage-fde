@@ -159,6 +159,8 @@ class GuardedTriageOutcome:
     # Day 15：精确位置映射审计载荷（original/sanitized 切片区间 + 分类统计），
     # 仅在真实外发 LLM 的链路填充；拒答/短路链路恒为 None（绝不推审计帧）。
     redaction_audit_payload: dict[str, Any] | None = None
+    # Day 21：Langfuse LLM 观测汇总（token/费用/响应时延/重试；未启用为 None）
+    trace_summary: dict[str, Any] | None = None
 
 
 def _manual_review_fallback(
@@ -221,6 +223,7 @@ def run_guarded_triage(
     retriever: Callable[..., list[dict[str, Any]]] | None = None,
     scope: AccessScope | None = None,
     sanitizer: RequestSanitizer | None = None,
+    observer: Any | None = None,
 ) -> GuardedTriageOutcome:
     """带两道确定性护栏的结构化研判入口。
 
@@ -236,6 +239,12 @@ def run_guarded_triage(
     Day 13：sanitizer 为请求级脱敏器（HTTP 链路必传，未传时创建独立实例）；
     调用 LLM 前对漏洞上下文 + 合规上下文（含人工追问）统一 sanitize()，
     审计记录随 outcome.redaction_audit 带出（仅 type/placeholder，无原文）。
+
+    Day 21：observer 为可选领域观测句柄（GuardedRunObserver，无侵入）。
+    传入时上报 record_retrieval 语义事件并挂载 LLM attempt 观察者
+    （Generation/响应时延/版本校验细节全部内聚在 observability 目录），
+    汇总随 outcome.trace_summary 带出；不传（默认）零额外开销，
+    Day 7-20 行为与测试替身契约完全不变。所有观测 Fail-Open。
     """
     scope = scope or GLOBAL_AUDIT_SCOPE
     sanitizer = sanitizer if sanitizer is not None else RequestSanitizer()
@@ -270,10 +279,19 @@ def run_guarded_triage(
             degraded=True,
         )
 
+    # Embedding 同样发往公网 SaaS：必须与后续 LLM 外发共用本请求的
+    # Sanitizer，先脱敏再检索，保证同一资产复用同一占位符编号。
+    query = sanitizer.sanitize(query)
     client = embedding_client or get_embedding_client()
     query_vec = client.embed_query(query)
     citations = (retriever or retrieve_citations)(query_vec, top_k, scope)
     max_similarity = max((float(c["similarity"]) for c in citations), default=0.0)
+    # Day 21：检索完成语义事件（Span/耗时/阈值 metadata 内聚在观察者）
+    if observer is not None:
+        observer.record_retrieval(
+            query=query, top_k=top_k, threshold=LOW_SIMILARITY_THRESHOLD,
+            citations=citations, max_similarity=max_similarity,
+        )
 
     # 2. 护栏一：低相似度代码级短路，严禁调用 LLM / Instructor
     if max_similarity < LOW_SIMILARITY_THRESHOLD:
@@ -343,10 +361,17 @@ def run_guarded_triage(
     }
     # 默认 runner 支持请求级 sanitizer 透传；测试替身/自定义 runner
     # 保持 Day 7 契约（仅 5 个参数），不强行注入新 kwarg。
+    collector = None
     if runner is _DEFAULT_STRUCTURED_RUNNER:
         runner_kwargs["sanitizer"] = sanitizer
+        # Day 21：LLM attempt 观察者（仅默认 runner 支持该 kwarg，Fail-Open）
+        if observer is not None:
+            collector = observer.llm_attempts()
+            if collector is not None:
+                runner_kwargs["trace_collector"] = collector
     try:
         result = runner(vuln_context, compliance_context, **runner_kwargs)
+        trace_summary = collector.finalize(final_result=result) if collector else None
         return GuardedTriageOutcome(
             result=result,
             llm_called=True,
@@ -356,6 +381,7 @@ def run_guarded_triage(
             citations=citations,
             redaction_audit=audit_meta,
             redaction_audit_payload=audit_payload,
+            trace_summary=trace_summary,
         )
     except (InstructorRetryException, ValidationError) as exc:
         # 重试耗尽：记录结构化日志并安全降级，绝不向调用方抛 500
@@ -389,6 +415,7 @@ def run_guarded_triage(
             "经 3 次校验重试（max_retries=3）后已安全降级为人工研判，"
             "请人工从真实可用版本中选择修复版本或另行处置。"
         )
+        trace_summary = collector.finalize(final_result=None) if collector else None
         return GuardedTriageOutcome(
             result=_manual_review_fallback(vuln, citations, reason),
             llm_called=True,
@@ -400,5 +427,6 @@ def run_guarded_triage(
             degraded=True,
             redaction_audit=audit_meta,
             redaction_audit_payload=audit_payload,
+            trace_summary=trace_summary,
         )
 

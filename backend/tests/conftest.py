@@ -20,7 +20,24 @@ load_dotenv(_REPO_ROOT / ".env", encoding="utf-8", override=False)
 # .env 未配置密钥时（如 CI 裸环境）注入测试专用密钥，保证夹具可签发
 os.environ.setdefault("JWT_SECRET_KEY", "pytest-only-day11-test-secret")
 
+# Day 21：单测环境默认关闭 Langfuse 上报（Fail-Open NoOp）。
+# 注意：app.main 导入期会执行 load_dotenv(..., override=True)，在 pytest
+# 收集阶段导入 app.main 时会把 .env 里的 LANGFUSE_ENABLED=true 覆盖回来；
+# 因此除模块级预设外，还通过 autouse 夹具在每个用例前后强制复位，彻底杜绝
+# 单测向本地真实 Langfuse 后台写入测试脏数据。
+os.environ["LANGFUSE_ENABLED"] = "false"
+
 from app.auth import CurrentUser, create_access_token  # noqa: E402
+from app.observability.langfuse_client import reset_langfuse  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _disable_langfuse_in_tests(monkeypatch):
+    """隔离 Langfuse：防 app.main 的 override=True 让单测污染真实 Langfuse。"""
+    monkeypatch.setenv("LANGFUSE_ENABLED", "false")
+    reset_langfuse()
+    yield
+    reset_langfuse()
 
 _TEST_USERS = {
     "dev_team_a": CurrentUser(

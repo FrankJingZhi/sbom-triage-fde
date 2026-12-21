@@ -6,6 +6,8 @@
     "dev:celery": "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES PYTHONPATH=backend uv --project backend run celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=4",
     "dev:old-portal": "uv --project backend run python -m http.server 8090 --directory mock-legacy-vuln-portal",
     "dev:frontend": "npm --prefix frontend run dev",
+    "dev:backend:whistle": "bash scripts/whistle_run.sh npm run dev:backend",
+    "dev:celery:whistle": "bash scripts/whistle_run.sh npm run dev:celery",
     "build:frontend": "npm --prefix frontend run build",
     "test:backend": "uv --project backend run pytest -v -s",
     "verify:day19-dom": "node scripts/verify_day19_dom.mjs",

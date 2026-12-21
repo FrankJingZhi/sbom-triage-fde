@@ -1,0 +1,66 @@
+# Day 21：Langfuse v2 私有化编排（轻量稳定版，无 ClickHouse / MinIO / Worker）
+#
+# 启动（仓库根目录）：
+#   docker compose -f docker-compose.langfuse.yml up -d
+# 访问：http://localhost:3001 （预设账号见 LANGFUSE_INIT_USER_*）
+#
+# 版本锁定：langfuse/langfuse:2 与 Python SDK langfuse>=2.57,<3.0 协议严格对齐；
+# 数据库使用独立 postgres:16-alpine（langfuse-db），绝不复用/污染业务 sbom_triage 库。
+#
+# 修改密钥：改下方 LANGFUSE_INIT_PROJECT_PUBLIC_KEY / LANGFUSE_INIT_PROJECT_SECRET_KEY
+# （以及 NEXTAUTH_SECRET / SALT / LANGFUSE_INIT_USER_PASSWORD），同步更新仓库根目录
+# .env 的 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY，然后：
+#   docker compose -f docker-compose.langfuse.yml down -v   # 注意：-v 会清空 Langfuse 历史 Trace
+#   docker compose -f docker-compose.langfuse.yml up -d
+# Headless 初始化仅在 langfuse-db 数据卷为空（首次启动）时生效。
+services:
+  langfuse-db:
+    image: postgres:16-alpine
+    container_name: langfuse-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: langfuse
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: langfuse
+    volumes:
+      - langfuse_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse -d langfuse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: langfuse
+    restart: unless-stopped
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    ports:
+      - "3001:3000"
+    environment:
+      DATABASE_URL: postgresql://langfuse:langfuse@langfuse-db:5432/langfuse
+      NEXTAUTH_URL: http://localhost:3001
+      # 私有化部署：禁用官方遥测
+      TELEMETRY_ENABLED: "false"
+      # 本地开发演示密钥（生产务必更换为随机强密钥：openssl rand -hex 32）
+      NEXTAUTH_SECRET: day21-local-dev-nextauth-secret-change-me
+      SALT: day21-local-dev-salt-change-me
+      # 关闭注册（仅预设账号可登录；需要多人使用时改为 true）
+      AUTH_DISABLE_SIGNUP: "true"
+      # --- Headless 初始化：首启即建组织/项目/固定 Key/登录账号 -------------
+      LANGFUSE_INIT_ORG_ID: sbom-triage-org
+      LANGFUSE_INIT_ORG_NAME: SBOM Triage FDE
+      LANGFUSE_INIT_PROJECT_ID: sbom-triage-fde
+      LANGFUSE_INIT_PROJECT_NAME: sbom-triage-fde
+      # 固定本地开发 Key（与 .env 的 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY 一致）
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-day21-sbom-triage-local
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-day21-sbom-triage-local
+      LANGFUSE_INIT_USER_EMAIL: admin@sbom-triage.local
+      LANGFUSE_INIT_USER_NAME: admin
+      LANGFUSE_INIT_USER_PASSWORD: Day21Langfuse!
+
+volumes:
+  langfuse_pgdata:

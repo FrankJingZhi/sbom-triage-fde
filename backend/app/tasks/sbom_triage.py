@@ -50,6 +50,7 @@ from app.services.triage_dispatcher import dispatch_triage_outcome
 from app.services.triage import fetch_vuln
 from app.services.sbom_parser import parse_trivy_report
 from app.services.triage_guardrail import run_guarded_triage
+from app.observability.triage_observer import BatchItemObserver, BatchTriageObserver
 
 logger = get_task_logger(__name__)
 
@@ -184,11 +185,13 @@ def _failure_record(item: Any, index: int, exc: Exception) -> dict[str, Any]:
 
 
 def _real_triage_one(
-    item: dict[str, Any], index: int, scope: AccessScope, task_id: str
+    item: dict[str, Any], index: int, scope: AccessScope, task_id: str,
+    item_obs: BatchItemObserver | None = None,
 ) -> dict[str, Any]:
     """real 模式单条：独立会话定位漏洞 -> Day 6/7 护栏研判 -> HITL 落库。
 
     每条独立 Session（用完即关），绝不跨条/跨进程复用连接。
+    Day 21：item_obs 为可选单条观测句柄（无侵入，默认 None 零开销）。
     """
     scan_id = _required_field(item, "scan_id")
     vuln_id = item.get("vuln_id")
@@ -218,7 +221,10 @@ def _real_triage_one(
             question=question if isinstance(question, str) else None,
             top_k=int(item.get("top_k") or 5),
             scope=scope,
+            observer=item_obs.guarded_observer() if item_obs is not None else None,
         )
+        if item_obs is not None:
+            item_obs.record_triage_outcome(outcome)
         result: VulnTriageResult = outcome.result
         record = {
             "index": index,
@@ -344,63 +350,81 @@ def triage_sbom_batch_task(
     errors: list[dict[str, Any]] = []
     _progress = _now_progress_writer(task_id, batch_id, tenant_id)
 
-    # RUNNING / denoising：进入去噪与研判主循环
-    _progress(
-        status="RUNNING", stage="denoising", total=total, processed=0,
-        succeeded=0, skipped=0, failed=0,
-    )
-    logger.info(
-        "[BATCH] start task_id=%s batch_id=%s tenant_id=%s role=%s mode=%s total=%d",
-        task_id, batch_id, tenant_id, role, mode, total,
-    )
-
-    for index, raw_item in enumerate(vuln_items):
-        record: dict[str, Any] | None = None
-        stage = "triaging"
-        try:
-            item = _validate_item(raw_item)
-            if mode == "real":
-                # real 模式一律以库内真实 dep_scope 为准（_real_triage_one
-                # 内做 dev_only 规则去噪），客户端传入的 dep_scope 不可信
-                record = _real_triage_one(item, index, scope, task_id)
-                stage = (
-                    "denoising"
-                    if record["status"] == "skipped_dev_only"
-                    else "triaging"
-                )
-            elif (item.get("dep_scope") or "") == "dev_only":
-                # mock 模式规则去噪：dev_only 跳过模拟研判耗时
-                stage = "denoising"
-                record = _dev_only_skip_record(item, index, mode="mock")
-            else:
-                record = _mock_triage_one(item, index, item_delay_ms)
-        except Exception as exc:  # noqa: BLE001 —— 单条异常隔离红线：绝不整批崩溃
-            logger.warning(
-                "[BATCH] item failed task_id=%s index=%d error=%s",
-                task_id, index, exc,
-            )
-            record = _failure_record(raw_item, index, exc)
-
-        if record["status"] == "skipped_dev_only":
-            skipped += 1
-        elif record["status"] == "failed":
-            failed += 1
-            errors.append(record)
-        else:
-            succeeded += 1
-            if record.get("outcome") == "pending_approval":
-                pending_approval += 1
-                stage = "persisting"  # 本条含 hitl_approvals(pending) 落库动作
-            elif record.get("outcome") == "auto_ticketed":
-                auto_ticketed += 1
-                stage = "persisting"  # 本条含 vuln_tickets(auto_approved) 落库动作
-        results.append(record)
-        processed += 1
-        # 每处理完 1 条实时更新进度（含失败/跳过条目 + 双轨分流计数）
+    # Day 21 重构：领域观察者收口全部观测细节（Trace/Span/成本汇总/flush），
+    # 业务层只保留 item_scope 上下文与单行语义事件。
+    with BatchTriageObserver(
+        task_id=task_id, tenant_id=tenant_id, role=role, mode=mode,
+        total=total, batch_id=batch_id,
+    ) as obs:
+        # RUNNING / denoising：进入去噪与研判主循环
         _progress(
-            status="RUNNING", stage=stage, total=total, processed=processed,
-            succeeded=succeeded, skipped=skipped, failed=failed,
+            status="RUNNING", stage="denoising", total=total, processed=0,
+            succeeded=0, skipped=0, failed=0,
+        )
+        logger.info(
+            "[BATCH] start task_id=%s batch_id=%s tenant_id=%s role=%s mode=%s total=%d",
+            task_id, batch_id, tenant_id, role, mode, total,
+        )
+
+        for index, raw_item in enumerate(vuln_items):
+            record: dict[str, Any] | None = None
+            stage = "triaging"
+            with obs.item_scope(raw_item, index) as item_obs:
+                try:
+                    item = _validate_item(raw_item)
+                    if mode == "real":
+                        # real 模式一律以库内真实 dep_scope 为准（_real_triage_one
+                        # 内做 dev_only 规则去噪），客户端传入的 dep_scope 不可信
+                        record = _real_triage_one(item, index, scope, task_id, item_obs)
+                        stage = (
+                            "denoising"
+                            if record["status"] == "skipped_dev_only"
+                            else "triaging"
+                        )
+                    elif (item.get("dep_scope") or "") == "dev_only":
+                        # mock 模式规则去噪：dev_only 跳过模拟研判耗时
+                        stage = "denoising"
+                        record = _dev_only_skip_record(item, index, mode="mock")
+                    else:
+                        record = _mock_triage_one(item, index, item_delay_ms)
+                        item_obs.record_mock_llm(record)
+                except Exception as exc:  # noqa: BLE001 —— 单条异常隔离红线：绝不整批崩溃
+                    logger.warning(
+                        "[BATCH] item failed task_id=%s index=%d error=%s",
+                        task_id, index, exc,
+                    )
+                    record = _failure_record(raw_item, index, exc)
+                item_obs.close(record)
+
+            if record["status"] == "skipped_dev_only":
+                skipped += 1
+            elif record["status"] == "failed":
+                failed += 1
+                errors.append(record)
+            else:
+                succeeded += 1
+                if record.get("outcome") == "pending_approval":
+                    pending_approval += 1
+                    stage = "persisting"  # 本条含 hitl_approvals(pending) 落库动作
+                elif record.get("outcome") == "auto_ticketed":
+                    auto_ticketed += 1
+                    stage = "persisting"  # 本条含 vuln_tickets(auto_approved) 落库动作
+            results.append(record)
+            processed += 1
+            # 每处理完 1 条实时更新进度（含失败/跳过条目 + 双轨分流计数）
+            _progress(
+                status="RUNNING", stage=stage, total=total, processed=processed,
+                succeeded=succeeded, skipped=skipped, failed=failed,
+                auto_ticketed=auto_ticketed, pending_approval=pending_approval,
+            )
+
+        # 去噪全景语义事件（本任务无独立解析阶段，按最终计数补记）
+        obs.record_denoise(
+            total_vulns=total, ignored_dev_count=skipped, triaged_count=total - skipped,
+        )
+        obs.set_counters(
             auto_ticketed=auto_ticketed, pending_approval=pending_approval,
+            failed=failed,
         )
 
     summary = {
@@ -534,146 +558,170 @@ def triage_sbom_upload_task(
 
     results: list[dict[str, Any]] = []
     scan_id = f"upload-{task_id}"
-    try:
-        # --- 阶段 1：parsing（5 -> 15）------------------------------------
-        _progress("RUNNING", "parsing", 5)
-        logger.info(
-            "[UPLOAD] start task_id=%s tenant_id=%s role=%s mode=%s file=%s",
-            task_id, tenant_id, role, mode, file_path,
-        )
-        # parse_trivy_report 内部显式 encoding="utf-8" 读取 + 三分类去噪 + 去重
-        parsed = parse_trivy_report(file_path)
-        records = parsed.records
-        if len(records) > MAX_BATCH_ITEMS:
-            raise ValueError(
-                f"单批最多 {MAX_BATCH_ITEMS} 条漏洞，解析得到 {len(records)} 条"
+    # Day 21 重构：领域观察者收口全部观测细节；异常终态/汇总/flush 由
+    # __exit__ 内聚处理（Worker 关停 -> INTERRUPTED，其余异常 -> FAILED）。
+    with BatchTriageObserver(
+        task_id=task_id, tenant_id=tenant_id, role=role, mode=mode,
+        filename=filename,
+    ) as obs:
+        try:
+            # --- 阶段 1：parsing（5 -> 15）------------------------------------
+            _progress("RUNNING", "parsing", 5)
+            logger.info(
+                "[UPLOAD] start task_id=%s tenant_id=%s role=%s mode=%s file=%s",
+                task_id, tenant_id, role, mode, file_path,
             )
-        state["total"] = len(records)
-        _progress("RUNNING", "parsing", 15)
+            # parse_trivy_report 内部显式 encoding="utf-8" 读取 + 三分类去噪 + 去重
+            parsed = parse_trivy_report(file_path)
+            records = parsed.records
+            if len(records) > MAX_BATCH_ITEMS:
+                raise ValueError(
+                    f"单批最多 {MAX_BATCH_ITEMS} 条漏洞，解析得到 {len(records)} 条"
+                )
+            state["total"] = len(records)
+            _progress("RUNNING", "parsing", 15)
 
-        # --- 阶段 2：denoising（15 -> 35）：确定性打标 + 真实字段入库 --------
-        _progress("RUNNING", "denoising", 15)
-        delete_sql, insert_sql = _upload_sql()
-        triage_items: list[dict[str, Any]] = []
-        # 单事务幂等入库：同 scan_id 先清理后插入（task_acks_late 重投递安全）
-        with SessionLocal() as session, session.begin():
-            session.execute(delete_sql, {"scan_id": scan_id})
-            for record in records:
-                row_id = session.execute(
-                    insert_sql,
-                    {
-                        "scan_id": scan_id,
-                        "cve_id": record.cve_id,
-                        "pkg_name": record.pkg_name,
-                        "installed_version": record.installed_version,
-                        "fixed_version": record.fixed_version,
-                        "severity": record.severity,
-                        "pkg_path": record.pkg_path,
-                        "dep_scope": record.dep_scope,
-                        "raw_json": json.dumps(record.raw_json, ensure_ascii=False),
-                        "tenant_id": tenant_id,
-                    },
-                ).scalar_one()
-                if record.dep_scope == "dev_only":
-                    state["dev_only_skipped"] += 1
-                else:
-                    triage_items.append(
+            # --- 阶段 2：denoising（15 -> 35）：确定性打标 + 真实字段入库 --------
+            _progress("RUNNING", "denoising", 15)
+            delete_sql, insert_sql = _upload_sql()
+            triage_items: list[dict[str, Any]] = []
+            # 单事务幂等入库：同 scan_id 先清理后插入（task_acks_late 重投递安全）
+            with SessionLocal() as session, session.begin():
+                session.execute(delete_sql, {"scan_id": scan_id})
+                for record in records:
+                    row_id = session.execute(
+                        insert_sql,
                         {
                             "scan_id": scan_id,
-                            "vuln_id": row_id,
                             "cve_id": record.cve_id,
                             "pkg_name": record.pkg_name,
                             "installed_version": record.installed_version,
                             "fixed_version": record.fixed_version,
                             "severity": record.severity,
+                            "pkg_path": record.pkg_path,
                             "dep_scope": record.dep_scope,
-                        }
-                    )
-        _progress("RUNNING", "denoising", 35)
+                            "raw_json": json.dumps(record.raw_json, ensure_ascii=False),
+                            "tenant_id": tenant_id,
+                        },
+                    ).scalar_one()
+                    if record.dep_scope == "dev_only":
+                        state["dev_only_skipped"] += 1
+                    else:
+                        triage_items.append(
+                            {
+                                "scan_id": scan_id,
+                                "vuln_id": row_id,
+                                "cve_id": record.cve_id,
+                                "pkg_name": record.pkg_name,
+                                "installed_version": record.installed_version,
+                                "fixed_version": record.fixed_version,
+                                "severity": record.severity,
+                                "dep_scope": record.dep_scope,
+                            }
+                        )
+            _progress("RUNNING", "denoising", 35)
+            # 解析 + 去噪阶段完成语义事件（压缩率/耗时内聚在观察者）
+            obs.record_denoise(
+                total_vulns=state["total"],
+                ignored_dev_count=state["dev_only_skipped"],
+                triaged_count=len(triage_items),
+            )
 
-        # --- 阶段 3：triaging（35 -> 95）：逐条研判 + 单条异常隔离 -----------
-        _progress("RUNNING", "triaging", 35)
-        triage_total = len(triage_items)
-        for index, item in enumerate(triage_items):
+            # --- 阶段 3：triaging（35 -> 95）：逐条研判 + 单条异常隔离 -----------
+            _progress("RUNNING", "triaging", 35)
+            triage_total = len(triage_items)
+            for index, item in enumerate(triage_items):
+                with obs.item_scope(item, index) as item_obs:
+                    try:
+                        # 与 Day 16 一致：单条入参硬校验（畸形 CVE 等进隔离分支）
+                        item = _validate_item(item)
+                        if mode == "real":
+                            record_out = _real_triage_one(item, index, scope, task_id, item_obs)
+                        else:
+                            record_out = _mock_triage_one(item, index, item_delay_ms)
+                            item_obs.record_mock_llm(record_out)
+                    except (WorkerTerminate, WorkerShutdown):
+                        # Ctrl+C 温关停：不是单条业务失败，向任务级分支冒泡，
+                        # 保留临时文件 + 不 ack，由 broker 重投递后从头幂等重跑
+                        # （item_scope 上下文自动以 WARNING 闭合本条 Span）
+                        raise
+                    except Exception as exc:  # noqa: BLE001 —— 单条隔离红线
+                        logger.warning(
+                            "[UPLOAD] item failed task_id=%s index=%d error=%s",
+                            task_id, index, exc,
+                        )
+                        record_out = _failure_record(item, index, exc)
+                    item_obs.close(record_out)
+                if record_out["status"] == "failed":
+                    state["failed_count"] += 1
+                    state["errors"].append(record_out)
+                elif record_out.get("outcome") == "auto_ticketed":
+                    state["auto_ticketed_count"] += 1
+                elif record_out.get("outcome") == "pending_approval":
+                    state["pending_approval_count"] += 1
+                results.append(record_out)
+                state["processed"] += 1
+                percent = 35 + int(60 * state["processed"] / max(triage_total, 1))
+                _progress("RUNNING", "triaging", min(percent, 95))
+
+            # --- 阶段 4：completed（100）---------------------------------------
+            _progress("COMPLETED", "completed", 100)
+            summary = {
+                "task_id": task_id,
+                "scan_id": scan_id,
+                "tenant_id": tenant_id,
+                "filename": filename,
+                "mode": mode,
+                "status": "COMPLETED",
+                "total": state["total"],
+                "processed": state["processed"],
+                "dev_only_skipped": state["dev_only_skipped"],
+                "failed_count": state["failed_count"],
+                "auto_ticketed_count": state["auto_ticketed_count"],
+                "pending_approval_count": state["pending_approval_count"],
+                "errors": state["errors"],
+                "results": results,
+            }
+            logger.info(
+                "[UPLOAD] done task_id=%s total=%d processed=%d dev_only_skipped=%d failed=%d",
+                task_id, state["total"], state["processed"],
+                state["dev_only_skipped"], state["failed_count"],
+            )
             try:
-                # 与 Day 16 一致：单条入参硬校验（畸形 CVE 等进隔离分支）
-                item = _validate_item(item)
-                if mode == "real":
-                    record_out = _real_triage_one(item, index, scope, task_id)
-                else:
-                    record_out = _mock_triage_one(item, index, item_delay_ms)
-            except (WorkerTerminate, WorkerShutdown):
-                # Ctrl+C 温关停：不是单条业务失败，向任务级分支冒泡，
-                # 保留临时文件 + 不 ack，由 broker 重投递后从头幂等重跑
-                raise
-            except Exception as exc:  # noqa: BLE001 —— 单条隔离红线
-                logger.warning(
-                    "[UPLOAD] item failed task_id=%s index=%d error=%s",
-                    task_id, index, exc,
-                )
-                record_out = _failure_record(item, index, exc)
-            if record_out["status"] == "failed":
-                state["failed_count"] += 1
-                state["errors"].append(record_out)
-            elif record_out.get("outcome") == "auto_ticketed":
-                state["auto_ticketed_count"] += 1
-            elif record_out.get("outcome") == "pending_approval":
-                state["pending_approval_count"] += 1
-            results.append(record_out)
-            state["processed"] += 1
-            percent = 35 + int(60 * state["processed"] / max(triage_total, 1))
-            _progress("RUNNING", "triaging", min(percent, 95))
-
-        # --- 阶段 4：completed（100）---------------------------------------
-        _progress("COMPLETED", "completed", 100)
-        summary = {
-            "task_id": task_id,
-            "scan_id": scan_id,
-            "tenant_id": tenant_id,
-            "filename": filename,
-            "mode": mode,
-            "status": "COMPLETED",
-            "total": state["total"],
-            "processed": state["processed"],
-            "dev_only_skipped": state["dev_only_skipped"],
-            "failed_count": state["failed_count"],
-            "auto_ticketed_count": state["auto_ticketed_count"],
-            "pending_approval_count": state["pending_approval_count"],
-            "errors": state["errors"],
-            "results": results,
-        }
-        logger.info(
-            "[UPLOAD] done task_id=%s total=%d processed=%d dev_only_skipped=%d failed=%d",
-            task_id, state["total"], state["processed"],
-            state["dev_only_skipped"], state["failed_count"],
-        )
-        try:
-            Path(file_path).unlink(missing_ok=True)
-        except OSError:
-            logger.warning("[UPLOAD] 临时文件清理失败 path=%s", file_path)
-        return summary
-    except (WorkerTerminate, WorkerShutdown, KeyboardInterrupt, SystemExit):
-        # Worker 关停（Ctrl+C / 重启）不是业务失败：不写 FAILED、不删临时文件、
-        # 不 ack（task_acks_late），broker 会把任务重投递给新 Worker 从头重跑。
-        logger.warning(
-            "[UPLOAD] worker shutting down, task interrupted task_id=%s stage=%s "
-            "processed=%d —— 临时文件已保留，重启 Worker 后将自动重跑",
-            task_id, state["stage"], state["processed"],
-        )
-        _progress(
-            "QUEUED", "queued", 0,
-            stage_label="Worker 中断，任务已重新排队，等待 Worker 调度",
-        )
-        raise
-    except Exception as exc:  # noqa: BLE001 —— 任务级失败：FAILED + 错误原因
-        message = f"{type(exc).__name__}: {exc}"[:500]
-        logger.exception("[UPLOAD] task failed task_id=%s", task_id)
-        state["errors"].append({"stage": "task", "error": message})
-        # 保留失败前进度百分比，避免前端进度条回跳 0
-        _progress("FAILED", "failed", state["percent"], stage_label="批量研判失败")
-        # 业务终态（成功/失败）才清理临时上传文件
-        try:
-            Path(file_path).unlink(missing_ok=True)
-        except OSError:
-            logger.warning("[UPLOAD] 临时文件清理失败 path=%s", file_path)
-        raise
+                Path(file_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("[UPLOAD] 临时文件清理失败 path=%s", file_path)
+            return summary
+        except (WorkerTerminate, WorkerShutdown, KeyboardInterrupt, SystemExit):
+            # Worker 关停（Ctrl+C / 重启）不是业务失败：不写 FAILED、不删临时文件、
+            # 不 ack（task_acks_late），broker 会把任务重投递给新 Worker 从头重跑。
+            logger.warning(
+                "[UPLOAD] worker shutting down, task interrupted task_id=%s stage=%s "
+                "processed=%d —— 临时文件已保留，重启 Worker 后将自动重跑",
+                task_id, state["stage"], state["processed"],
+            )
+            _progress(
+                "QUEUED", "queued", 0,
+                stage_label="Worker 中断，任务已重新排队，等待 Worker 调度",
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 任务级失败：FAILED + 错误原因
+            message = f"{type(exc).__name__}: {exc}"[:500]
+            logger.exception("[UPLOAD] task failed task_id=%s", task_id)
+            state["errors"].append({"stage": "task", "error": message})
+            # 保留失败前进度百分比，避免前端进度条回跳 0
+            _progress("FAILED", "failed", state["percent"], stage_label="批量研判失败")
+            # 业务终态（成功/失败）才清理临时上传文件
+            try:
+                Path(file_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("[UPLOAD] 临时文件清理失败 path=%s", file_path)
+            raise
+        finally:
+            # 单行语义同步：业务计数器 -> 观察者（Trace 顶层汇总事实源）
+            obs.set_counters(
+                total=state["total"], ignored_dev=state["dev_only_skipped"],
+                auto_ticketed=state["auto_ticketed_count"],
+                pending_approval=state["pending_approval_count"],
+                failed=state["failed_count"],
+            )
