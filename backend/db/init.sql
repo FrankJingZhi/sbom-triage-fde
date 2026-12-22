@@ -158,3 +158,44 @@ CREATE INDEX IF NOT EXISTS idx_vuln_tickets_cve_id ON vuln_tickets (cve_id);
 CREATE INDEX IF NOT EXISTS idx_vuln_tickets_tenant_created ON vuln_tickets (tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_vuln_tickets_action ON vuln_tickets (final_action);
 CREATE INDEX IF NOT EXISTS idx_vuln_tickets_approval_source ON vuln_tickets (approval_source);
+
+-- ============================================================================
+-- Day 22：误判纠错入库（triage_feedbacks）
+-- BEGIN DAY22 DDL（与 backend/db/migrate_day22_feedbacks.sql 同名段落严格一致，
+-- 勿单边修改；test_day22_feedbacks.py 逐字节比对两段 DDL）
+-- ============================================================================
+-- Day 22：误判纠错反馈表（研判结论的人工纠错样本，导出为 .jsonl 离线评测集）
+-- 枚举与 backend/app/schemas/feedback.py、init.sql CHECK 三方严格一致；
+-- ticket_id / vuln_id 为可空回链（上游清理时置空，既不阻塞删除也不丢纠错样本）；
+-- tenant_id / classification 由服务端按验签 JWT 裁决（继承自工单行或漏洞行），
+-- 客户端传入一律被 reject_forged_scope_params 拒绝（403）。
+CREATE TABLE IF NOT EXISTS triage_feedbacks (
+    id                      SERIAL PRIMARY KEY,
+    ticket_id               INT REFERENCES vuln_tickets(id) ON DELETE SET NULL,
+    vuln_id                 INT REFERENCES sbom_vulns(id) ON DELETE SET NULL,
+    cve_id                  TEXT NOT NULL,
+    package_name            TEXT NOT NULL,
+    original_action         TEXT NOT NULL,
+    expected_action         TEXT NOT NULL,
+    expected_fixed_version  TEXT,
+    approval_source         VARCHAR(32) NOT NULL DEFAULT 'triage_stream',
+    reason                  TEXT NOT NULL,
+    submitted_by            TEXT NOT NULL,
+    tenant_id               VARCHAR(64) NOT NULL DEFAULT 'shared',
+    classification          VARCHAR(32) NOT NULL DEFAULT 'public',
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_triage_feedbacks_original_action
+        CHECK (original_action IN ('upgrade', 'exempt_vex', 'mitigate', 'manual_review')),
+    CONSTRAINT chk_triage_feedbacks_expected_action
+        CHECK (expected_action IN ('upgrade', 'exempt_vex', 'mitigate', 'manual_review')),
+    CONSTRAINT chk_triage_feedbacks_approval_source
+        CHECK (approval_source IN ('auto_approved', 'human_approved', 'triage_stream')),
+    CONSTRAINT chk_triage_feedbacks_classification
+        CHECK (classification IN ('public', 'internal_dev', 'internal_0day'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_triage_feedbacks_tenant_created
+    ON triage_feedbacks (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_triage_feedbacks_cve_id ON triage_feedbacks (cve_id);
+CREATE INDEX IF NOT EXISTS idx_triage_feedbacks_ticket_id ON triage_feedbacks (ticket_id);
+-- END DAY22 DDL

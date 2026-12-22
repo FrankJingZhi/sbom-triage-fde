@@ -282,6 +282,62 @@ export interface TicketFilters {
   approval_source?: ApprovalSource;
 }
 
+/** ===== Day 22：误判纠错入库（triage_feedbacks）与 .jsonl 评测集导出 =====
+ *  事实源对齐 backend/app/schemas/feedback.py 与 backend/db/init.sql 的
+ *  triage_feedbacks DDL（枚举三处严格一致，严禁臆造字段）。 */
+
+/** 纠错动作枚举：三条正式处置出口 + manual_review
+ *  （右栏流式研判的降级结论本身就是待纠错对象，故比审批出口多一档） */
+export type FeedbackAction = FinalAction | 'manual_review';
+
+/** 纠错样本来源：工单继承 auto/human_approved，右栏流式为 triage_stream */
+export type FeedbackSource = ApprovalSource | 'triage_stream';
+
+/** POST /api/feedbacks 请求体。
+ *  入口 A 传 ticket_id（后端按工单行回填上下文）；
+ *  入口 B 传 cve_id + package_name + original_action（右栏流式结果区）。
+ *  红线：绝不携带 tenant_id / classification / submitted_by（后端 403 / 忽略）。 */
+export interface FeedbackCreatePayload {
+  ticket_id?: number;
+  vuln_id?: number;
+  cve_id?: string;
+  package_name?: string;
+  original_action?: FeedbackAction;
+  expected_action: FeedbackAction;
+  expected_fixed_version?: string;
+  approval_source?: FeedbackSource;
+  reason: string;
+}
+
+/** triage_feedbacks 单行（对齐后端 FeedbackItem） */
+export interface FeedbackItem {
+  id: number;
+  ticket_id: number | null;
+  vuln_id: number | null;
+  cve_id: string;
+  package_name: string;
+  original_action: FeedbackAction;
+  expected_action: FeedbackAction;
+  expected_fixed_version: string | null;
+  approval_source: FeedbackSource;
+  reason: string;
+  submitted_by: string;
+  tenant_id: string;
+  classification: string;
+  created_at: string;
+}
+
+export interface FeedbackListResponse {
+  items: FeedbackItem[];
+  total: number;
+}
+
+/** 纠错列表/导出可选筛选（非法值后端 422） */
+export interface FeedbackFilters {
+  expected_action?: FeedbackAction;
+  approval_source?: FeedbackSource;
+}
+
 /** POST /api/hitl/approve 200 返回体 */
 export interface HitlApproveResponse {
   approval_id: string;

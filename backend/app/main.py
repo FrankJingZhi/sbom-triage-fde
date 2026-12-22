@@ -37,6 +37,7 @@ from app.api.compliance import router as compliance_router  # noqa: E402
 from app.api.documents import router as documents_router  # noqa: E402
 from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
+from app.api.feedbacks import router as feedbacks_router  # noqa: E402
 from app.api.tickets import router as tickets_router  # noqa: E402
 from app.api.triage import router as triage_router  # noqa: E402
 from app.api.vulns import router as vulns_router  # noqa: E402
@@ -85,6 +86,8 @@ app.include_router(tickets_router)
 app.include_router(compliance_router)
 # Day 16：批量异步研判投递 + 任务进度查询（Celery + Redis）
 app.include_router(batch_triage_router)
+# Day 22：误判纠错入库 + .jsonl 离线评测集导出
+app.include_router(feedbacks_router)
 
 
 @app.get("/health")

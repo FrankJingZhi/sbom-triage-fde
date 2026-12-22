@@ -3,9 +3,12 @@ import { openTriageStream, TriageStreamError } from '../api/client'
 import DispositionDecisionCard from './DispositionDecisionCard'
 import HitlApprovalCard from './HitlApprovalCard'
 import RedactionAuditModal from './RedactionAuditModal'
+import FeedbackModal, { type FeedbackContext } from './FeedbackModal'
 import type {
   AutoTicketedFrame,
   Citation,
+  FeedbackAction,
+  FeedbackItem,
   HitlApproveResponse,
   HitlPendingFrame,
   RedactionAuditPayload,
@@ -188,6 +191,9 @@ export default function TriagePanel({
   const answerRef = useRef<HTMLDivElement | null>(null)
   // Day 10：当前活跃 SSE 请求的 AbortController（新请求/卸载时自动 abort 上一次）
   const abortRef = useRef<AbortController | null>(null)
+  // Day 22：右栏「报告误判」弹窗（本次研判结论的纠错入库）
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
+  const [feedbackSaved, setFeedbackSaved] = useState<FeedbackItem | null>(null)
 
   useEffect(() => {
     if (!request) return
@@ -207,6 +213,9 @@ export default function TriagePanel({
     setAuditOpen(false)
     setStopped(false)
     setRunning(true)
+    // Day 22：新一轮研判开启时重置上一轮的纠错弹窗与回执
+    setFeedbackOpen(false)
+    setFeedbackSaved(null)
     if (request.question !== undefined) {
       setQuestion(request.question)
       setAskedQuestion(request.question)
@@ -332,6 +341,51 @@ export default function TriagePanel({
     if (!canSend || !manualVuln) return
     onManualSend(manualVuln, question.trim())
   }
+
+  /** Day 22：本次研判是否已产出可纠错的结论（流式中不展示操作栏） */
+  const hasConclusion =
+    !running && (structured !== null || autoTicketed !== null || hitlPending !== null)
+
+  /** 结果区纠错上下文：已自动建单则绑定 ticket_id（后端按工单行回填），
+   *  否则携带 vuln_id / cve_id / package_name / 原判动作 + triage_stream 来源。 */
+  const triageFeedbackContext: FeedbackContext | null = hasConclusion
+    ? (() => {
+        const cveId =
+          structured?.result.cve_id ?? autoTicketed?.cve_id ?? hitlPending?.cve_id ?? meta?.cve_id ?? ''
+        const pkgName =
+          structured?.result.pkg_name ??
+          autoTicketed?.package_name ??
+          hitlPending?.package_name ??
+          meta?.pkg_name ??
+          ''
+        const originalAction: FeedbackAction =
+          structured?.result.action ?? autoTicketed?.final_action ?? 'manual_review'
+        const vulnId = meta?.id ?? request?.vuln.id
+        if (autoTicketed) {
+          return {
+            ticket_id: autoTicketed.ticket_id,
+            cve_id: cveId,
+            package_name: pkgName,
+            installed_version: meta?.installed_version,
+            original_action: autoTicketed.final_action,
+            approval_source: 'auto_approved',
+            contextNote: '右栏流式入口 · 本次已自动生成工单，纠错按工单 # 回填落库',
+          }
+        }
+        return {
+          ...(vulnId !== undefined ? { vuln_id: vulnId } : {}),
+          cve_id: cveId,
+          package_name: pkgName,
+          installed_version: meta?.installed_version,
+          original_action: originalAction,
+          approval_source: 'triage_stream',
+          contextNote:
+            hitlPending ?? structured
+              ? '右栏流式入口 · 未生成正式工单，approval_source 记为 triage_stream'
+              : '右栏流式入口',
+        }
+      })()
+    : null
 
   return (
     <div className='flex h-full min-h-0 flex-col bg-white'>
@@ -589,6 +643,27 @@ export default function TriagePanel({
               {done.model ? ' · ' + done.model : ''}
             </div>
           )}
+
+          {/* Day 22：结果区操作栏 —— 报告误判（入库为 .jsonl 评测样本） */}
+          {hasConclusion && triageFeedbackContext && (
+            <div className='flex flex-wrap items-center gap-2 border-t border-slate-100 bg-slate-50/70 px-3 py-1.5'>
+              <button
+                className={
+                  'rounded border px-2 py-0.5 text-[11px] font-semibold transition-colors ' +
+                  (feedbackSaved
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                    : 'border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100')
+                }
+                title='本次研判结论有误？提交纠错样本（POST /api/feedbacks）'
+                onClick={() => setFeedbackOpen(true)}
+              >
+                {feedbackSaved ? '✓ 已报告误判 #' + feedbackSaved.id : '⚠ 报告误判'}
+              </button>
+              <span className='text-[10px] text-slate-400'>
+                纠错样本可在「正式工单结果」页导出为 .jsonl 评测集
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -656,6 +731,18 @@ export default function TriagePanel({
         <RedactionAuditModal
           audit={redactionAudit}
           onClose={() => setAuditOpen(false)}
+        />
+      )}
+
+      {feedbackOpen && triageFeedbackContext && (
+        <FeedbackModal
+          context={triageFeedbackContext}
+          onClose={() => setFeedbackOpen(false)}
+          onSubmitted={(item) => {
+            setFeedbackSaved(item)
+            // 纠错入库同样属于工作区状态变化：通知父级刷新角标/列表
+            onWorkflowChanged?.()
+          }}
         />
       )}
     </div>

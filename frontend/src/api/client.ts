@@ -1,5 +1,9 @@
 import type {
   DepScope,
+  FeedbackCreatePayload,
+  FeedbackFilters,
+  FeedbackItem,
+  FeedbackListResponse,
   HitlApprovalStatusFilter,
   HitlApprovalsResponse,
   HitlApprovePayload,
@@ -255,6 +259,110 @@ async function readErrorDetail(res: Response): Promise<string> {
     // 非 JSON 错误体，保留状态码描述
   }
   return detail;
+}
+
+/** ===== Day 22：误判纠错入库 + .jsonl 评测集导出 ===== */
+
+/** 导出结果（样本条数 + 落盘文件名），供按钮旁即时反馈。 */
+export interface FeedbackExportResult {
+  filename: string;
+  count: number;
+  bytes: number;
+}
+
+/** POST /api/feedbacks：提交一条误判纠错（201 -> FeedbackItem）。
+ *  submitted_by / tenant_id / classification 由后端按验签 JWT 裁决，前端不传。 */
+export async function createFeedback(
+  payload: FeedbackCreatePayload,
+  signal?: AbortSignal,
+): Promise<FeedbackItem> {
+  const res = await authFetch(API_BASE_URL + '/api/feedbacks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    throw new UploadApiError(
+      'POST /api/feedbacks 失败：' + (await readErrorDetail(res)),
+      res.status,
+    );
+  }
+  return (await res.json()) as FeedbackItem;
+}
+
+/** GET /api/feedbacks（created_at DESC；可选 expected_action / approval_source 筛选）。 */
+export async function fetchFeedbacks(
+  filters?: FeedbackFilters,
+  signal?: AbortSignal,
+): Promise<FeedbackListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.expected_action) params.set('expected_action', filters.expected_action);
+  if (filters?.approval_source) params.set('approval_source', filters.approval_source);
+  const qs = params.toString();
+  const res = await authFetch(
+    API_BASE_URL + '/api/feedbacks' + (qs ? '?' + qs : ''),
+    { signal },
+  );
+  if (!res.ok) {
+    throw new Error('GET /api/feedbacks 失败：' + (await readErrorDetail(res)));
+  }
+  return (await res.json()) as FeedbackListResponse;
+}
+
+/** GET /api/feedbacks/export.jsonl：带鉴权下载评测集并触发浏览器落盘。
+ *
+ * 红线：导出接口需 Authorization 头，绝不能用裸 <a href>（无 Token 必然 401）。
+ * 这里走 authFetch -> response.blob() -> ObjectURL -> 一次性 <a download>，
+ * 401 由 authFetch 全局拦截弹登录框；0 条样本后端返回 200 空文本（合法 0 行
+ * JSONL），count=0 交由调用方提示「暂无样本」。 */
+export async function downloadFeedbacksJsonl(
+  filters?: FeedbackFilters,
+  signal?: AbortSignal,
+): Promise<FeedbackExportResult> {
+  const params = new URLSearchParams();
+  if (filters?.expected_action) params.set('expected_action', filters.expected_action);
+  if (filters?.approval_source) params.set('approval_source', filters.approval_source);
+  const qs = params.toString();
+
+  let res: Response;
+  try {
+    res = await authFetch(
+      API_BASE_URL + '/api/feedbacks/export.jsonl' + (qs ? '?' + qs : ''),
+      { signal },
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error(
+      '网络请求失败，无法连接后端：' + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(
+      '评测集导出失败：' + (await readErrorDetail(res)),
+      res.status,
+    );
+  }
+
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const matched = /filename="?([^";]+)"?/i.exec(disposition);
+  const filename = matched?.[1]?.trim() || 'triage_eval_dataset.jsonl';
+
+  const blob = await res.blob();
+  const text = await blob.text();
+  const count = text.split('\n').filter((line) => line.trim() !== '').length;
+
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  // 立即释放会让部分浏览器取消下载，延后一拍再回收
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+
+  return { filename, count, bytes: blob.size };
 }
 
 /** POST /api/triage/upload（multipart/form-data，字段 file；不手动设 Content-Type，
