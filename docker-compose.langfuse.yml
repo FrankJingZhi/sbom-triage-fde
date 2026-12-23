@@ -1,3 +1,8 @@
+# DEPRECATED（Day 23）：此独立编排已被根目录 docker-compose.yml 收编。
+# 请改用：docker compose --profile observability up -d --build
+# 本文件仅为历史迁移提示保留，不再作为启动事实源；密钥统一在根目录 .env 配置。
+# 原 langfuse_pgdata 卷名与宿主 3001 端口均已在根编排中保留。
+#
 # Day 21：Langfuse v2 私有化编排（轻量稳定版，无 ClickHouse / MinIO / Worker）
 #
 # 启动（仓库根目录）：
@@ -21,7 +26,7 @@ services:
     environment:
       POSTGRES_DB: langfuse
       POSTGRES_USER: langfuse
-      POSTGRES_PASSWORD: langfuse
+      POSTGRES_PASSWORD: "${LANGFUSE_DB_PASSWORD:-langfuse}"
     volumes:
       - langfuse_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -41,13 +46,13 @@ services:
     ports:
       - "3001:3000"
     environment:
-      DATABASE_URL: postgresql://langfuse:langfuse@langfuse-db:5432/langfuse
+      DATABASE_URL: "postgresql://langfuse:${LANGFUSE_DB_PASSWORD:-langfuse}@langfuse-db:5432/langfuse"
       NEXTAUTH_URL: http://localhost:3001
       # 私有化部署：禁用官方遥测
       TELEMETRY_ENABLED: "false"
       # 本地开发演示密钥（生产务必更换为随机强密钥：openssl rand -hex 32）
-      NEXTAUTH_SECRET: day21-local-dev-nextauth-secret-change-me
-      SALT: day21-local-dev-salt-change-me
+      NEXTAUTH_SECRET: "${LANGFUSE_NEXTAUTH_SECRET:-day21-local-dev-nextauth-secret-change-me}"
+      SALT: "${LANGFUSE_SALT:-day21-local-dev-salt-change-me}"
       # 关闭注册（仅预设账号可登录；需要多人使用时改为 true）
       AUTH_DISABLE_SIGNUP: "true"
       # --- Headless 初始化：首启即建组织/项目/固定 Key/登录账号 -------------
@@ -56,11 +61,11 @@ services:
       LANGFUSE_INIT_PROJECT_ID: sbom-triage-fde
       LANGFUSE_INIT_PROJECT_NAME: sbom-triage-fde
       # 固定本地开发 Key（与 .env 的 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY 一致）
-      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-day21-sbom-triage-local
-      LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-day21-sbom-triage-local
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-pk-lf-day23-sbom-triage-local}"
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: "${LANGFUSE_SECRET_KEY:-sk-lf-day23-sbom-triage-local}"
       LANGFUSE_INIT_USER_EMAIL: admin@sbom-triage.local
       LANGFUSE_INIT_USER_NAME: admin
-      LANGFUSE_INIT_USER_PASSWORD: Day21Langfuse!
+      LANGFUSE_INIT_USER_PASSWORD: "${LANGFUSE_INIT_USER_PASSWORD:-Day21Langfuse!}"
 
 volumes:
   langfuse_pgdata:

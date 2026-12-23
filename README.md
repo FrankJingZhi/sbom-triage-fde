@@ -1,8 +1,19 @@
 # 项目启动
 
 ```bash
-# 1. 基础设施（PG + pgvector、Redis；均有 healthcheck 与数据持久化）
-docker compose up -d
+# 全栈交付：PG + Redis + FastAPI + Celery Worker + Frontend/Nginx
+docker compose up -d --build
+# 打开 http://localhost；宿主端口可用 .env 的 NGINX_PORT 修改
+
+# 可选 Langfuse v2 可观测栈（http://localhost:3001）
+docker compose --profile observability up -d --build
+```
+
+## 本地热重载开发
+
+```bash
+# 1. 仅启动基础设施，避免与本地 API/Worker/前端进程重复
+docker compose up -d db redis
 
 # 2. 后端 API（热重载）
 uv --project backend run uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
@@ -106,9 +117,10 @@ b:triage                # 只看响应体含 triage 的记录
 
 ```bash
 # 1. 启动 Langfuse（独立 PG，不污染业务库；宿主端口 3001）
-docker compose -f docker-compose.langfuse.yml up -d
-# 登录 http://localhost:3001 （预设账号 admin@sbom-triage.local / Day21Langfuse!）
-# Key/账号修改方式见 docker-compose.langfuse.yml 顶部注释
+docker compose --profile observability up -d
+# 默认登录 http://localhost:3001 （admin@sbom-triage.local / Day23Langfuse!）
+# 既有 Day21 数据卷沿用原账号/密钥；新部署请在根目录 .env 自定义
+# 旧 docker-compose.langfuse.yml 已废弃
 
 # 2. .env 已含 LANGFUSE_ENABLED / LANGFUSE_HOST / LANGFUSE_PUBLIC_KEY /
 #    LANGFUSE_SECRET_KEY / LLM_INPUT_COST_PER_1M / LLM_OUTPUT_COST_PER_1M

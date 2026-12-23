@@ -30,6 +30,7 @@ from __future__ import annotations
 import codecs
 import json
 import logging
+import os
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -231,7 +232,9 @@ def get_batch_task_status(
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50MB 硬上限
 _UPLOAD_CHUNK_BYTES = 1024 * 1024    # 1MB 流式分块
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-UPLOAD_TMP_DIR = _REPO_ROOT / "backend" / "tmp" / "uploads"
+UPLOAD_TMP_DIR = Path(
+    os.getenv("UPLOAD_TMP_DIR", _REPO_ROOT / "backend" / "tmp" / "uploads")
+)
 
 
 def _sniff_json_structure(path: Path) -> None:

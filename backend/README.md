@@ -30,8 +30,8 @@
 
 ### 启动（仓库根目录）
 ```bash
-# 基础设施（已含 sbom-pg:5433 / sbom-redis:6379）
-docker compose up -d
+# 仅启动基础设施（已含 sbom-pg:5433 / sbom-redis:6379）
+docker compose up -d db redis
 
 # API（--reload 热重载）
 uv --project backend run uvicorn --app-dir backend --reload-dir backend \

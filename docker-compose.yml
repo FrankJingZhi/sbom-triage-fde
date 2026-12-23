@@ -1,3 +1,17 @@
+# Day 23：全栈一体化编排；默认启动 DB/Redis/API/Worker/Nginx。
+# 可选可观测栈：docker compose --profile observability up -d --build
+# 前端入口：http://localhost（可用 NGINX_PORT 修改宿主端口）。
+
+x-backend-env-file: &backend-env-file
+  - .env
+
+x-backend-environment: &backend-environment
+  DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/sbom_triage
+  REDIS_URL: redis://redis:6379/0
+  LANGFUSE_HOST: http://langfuse:3000
+  UPLOAD_TMP_DIR: /shared/uploads
+  COMPLIANCE_DATA_DIR: /app/data
+
 # Day 1 基础设施：PostgreSQL 16 + pgvector
 # 首次启动时自动执行 backend/db/init.sql 建表（仅数据卷为空时触发）
 # Day 16 补账：Redis 7（Celery broker/result backend + 批量进度存储），
@@ -41,6 +55,129 @@ services:
       retries: 10
       start_period: 5s
 
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: sbom-triage-backend:day23
+    container_name: sbom-backend
+    restart: unless-stopped
+    env_file: *backend-env-file
+    environment: *backend-environment
+    volumes:
+      - sbom_uploads:/shared/uploads
+      - ./data:/app/data:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); assert r.status == 200"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  celery-worker:
+    image: sbom-triage-backend:day23
+    pull_policy: never
+    container_name: sbom-celery-worker
+    restart: unless-stopped
+    command: ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
+    env_file: *backend-env-file
+    environment: *backend-environment
+    volumes:
+      - sbom_uploads:/shared/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "celery", "-A", "app.celery_app:celery_app", "inspect", "ping", "--timeout", "5"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 40s
+
+  nginx:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    image: sbom-triage-nginx:day23
+    container_name: sbom-nginx
+    restart: unless-stopped
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  langfuse-db:
+    image: postgres:16-alpine
+    container_name: langfuse-db
+    restart: unless-stopped
+    profiles: ["observability"]
+    environment:
+      POSTGRES_DB: langfuse
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: "${LANGFUSE_DB_PASSWORD:-langfuse}"
+    volumes:
+      - langfuse_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse -d langfuse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: langfuse
+    restart: unless-stopped
+    profiles: ["observability"]
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    ports:
+      - "3001:3000"
+    environment:
+      DATABASE_URL: "postgresql://langfuse:${LANGFUSE_DB_PASSWORD:-langfuse}@langfuse-db:5432/langfuse"
+      NEXTAUTH_URL: "${LANGFUSE_NEXTAUTH_URL:-http://localhost:3001}"
+      # Next standalone must listen on loopback too for the container healthcheck.
+      HOSTNAME: 0.0.0.0
+      TELEMETRY_ENABLED: "false"
+      # Preserve Day 21 sessions on upgrades; production must override these.
+      NEXTAUTH_SECRET: "${LANGFUSE_NEXTAUTH_SECRET:-day21-local-dev-nextauth-secret-change-me}"
+      SALT: "${LANGFUSE_SALT:-day21-local-dev-salt-change-me}"
+      AUTH_DISABLE_SIGNUP: "true"
+      LANGFUSE_INIT_ORG_ID: sbom-triage-org
+      LANGFUSE_INIT_ORG_NAME: SBOM Triage FDE
+      LANGFUSE_INIT_PROJECT_ID: sbom-triage-fde
+      LANGFUSE_INIT_PROJECT_NAME: sbom-triage-fde
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-pk-lf-day23-sbom-triage-local}"
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: "${LANGFUSE_SECRET_KEY:-sk-lf-day23-sbom-triage-local}"
+      LANGFUSE_INIT_USER_EMAIL: admin@sbom-triage.local
+      LANGFUSE_INIT_USER_NAME: admin
+      LANGFUSE_INIT_USER_PASSWORD: "${LANGFUSE_INIT_USER_PASSWORD:-Day21Langfuse!}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/public/health').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 60s
+
 volumes:
   pgdata:
   redisdata:
+  sbom_uploads:
+  langfuse_pgdata:

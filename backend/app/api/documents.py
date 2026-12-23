@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -24,7 +25,7 @@ from app.db.session import get_db
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_DATA_DIR = (_REPO_ROOT / "data").resolve()
+_DATA_DIR = Path(os.getenv("COMPLIANCE_DATA_DIR", _REPO_ROOT / "data")).resolve()
 _COMPLIANCE_DIR = (_DATA_DIR / "compliance").resolve()
 
 
