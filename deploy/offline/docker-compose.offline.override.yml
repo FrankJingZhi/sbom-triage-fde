@@ -1,0 +1,15 @@
+services:
+  db:
+    pull_policy: never
+  redis:
+    pull_policy: never
+  backend:
+    pull_policy: never
+  celery-worker:
+    pull_policy: never
+  nginx:
+    pull_policy: never
+  langfuse-db:
+    pull_policy: never
+  langfuse:
+    pull_policy: never

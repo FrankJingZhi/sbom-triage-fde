@@ -12,3 +12,4 @@ backend/tmp/
 .whistle/
 # macOS 目录显示配置，不入库
 .DS_Store
+dist
