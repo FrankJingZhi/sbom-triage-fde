@@ -8,6 +8,7 @@ import type {
   HitlApprovalsResponse,
   HitlApprovePayload,
   HitlApproveResponse,
+  MetricsSummary,
   TicketFilters,
   TicketListResponse,
   TriageErrorKind,
@@ -233,6 +234,16 @@ export async function fetchTickets(
     throw new Error('GET /api/tickets 失败：' + (await readErrorDetail(res)));
   }
   return (await res.json()) as TicketListResponse;
+}
+
+/** GET /api/metrics/summary：当前 JWT 可见范围内的效能聚合。
+ *  401 由 authFetch 触发统一登出；AbortSignal 用于切换视图/刷新时取消旧请求。 */
+export async function fetchMetricsSummary(signal?: AbortSignal): Promise<MetricsSummary> {
+  const res = await authFetch(API_BASE_URL + '/api/metrics/summary', { signal });
+  if (!res.ok) {
+    throw new Error('GET /api/metrics/summary 失败：' + (await readErrorDetail(res)));
+  }
+  return (await res.json()) as MetricsSummary;
 }
 
 /** ===== Day 17：批量 SBOM 上传 + 任务进度查询 =====

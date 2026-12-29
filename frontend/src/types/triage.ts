@@ -282,6 +282,64 @@ export interface TicketFilters {
   approval_source?: ApprovalSource;
 }
 
+/** ===== Day 25：研判效能看板（GET /api/metrics/summary） ===== */
+
+export interface MetricsScope {
+  role: string;
+  tenant_id: string;
+  is_global_auditor: boolean;
+}
+
+export interface SbomMetrics {
+  total_vulns: number;
+  dev_only_count: number;
+  runtime_direct_count: number;
+  runtime_transitive_count: number;
+  unknown_scope_count: number;
+  denoise_rate: number;
+}
+
+export interface HitlMetrics {
+  total_approvals: number;
+  pending_count: number;
+  approved_count: number;
+  rejected_count: number;
+  resolution_rate: number;
+  by_proposed_action: Record<TriageAction, number>;
+}
+
+export interface TicketMetrics {
+  total_tickets: number;
+  auto_approved_count: number;
+  human_approved_count: number;
+  auto_approval_rate: number;
+  by_action: Record<FinalAction, number>;
+}
+
+export interface CorrectionFlow {
+  original_action: FeedbackAction;
+  expected_action: FeedbackAction;
+  count: number;
+}
+
+export interface FeedbackMetrics {
+  total_feedbacks: number;
+  corrected_ticket_count: number;
+  stream_feedback_count: number;
+  ticket_misjudgment_rate: number;
+  by_expected_action: Record<FeedbackAction, number>;
+  top_correction_flows: CorrectionFlow[];
+}
+
+export interface MetricsSummary {
+  scope: MetricsScope;
+  sbom: SbomMetrics;
+  hitl: HitlMetrics;
+  tickets: TicketMetrics;
+  feedbacks: FeedbackMetrics;
+  generated_at: string;
+}
+
 /** ===== Day 22：误判纠错入库（triage_feedbacks）与 .jsonl 评测集导出 =====
  *  事实源对齐 backend/app/schemas/feedback.py 与 backend/db/init.sql 的
  *  triage_feedbacks DDL（枚举三处严格一致，严禁臆造字段）。 */

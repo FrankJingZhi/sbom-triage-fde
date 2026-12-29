@@ -3,6 +3,7 @@ import ApprovalCenterPanel from './components/ApprovalCenterPanel';
 import BatchUploadPanel from './components/BatchUploadPanel';
 import ErrorBoundary from './components/ErrorBoundary';
 import LoginModal from './components/LoginModal';
+import MetricsDashboardPanel from './components/MetricsDashboardPanel';
 import PdfPanel from './components/PdfPanel';
 import TicketsBoardPanel from './components/TicketsBoardPanel';
 import TriagePanel, { type TriageRequest } from './components/TriagePanel';
@@ -12,13 +13,14 @@ import { logout, restoreSession, useAuth, type AuthSession } from './lib/auth';
 import { purgeLegacyGlobalTask, readActiveBatchTask } from './lib/batchTask';
 import type { ActiveSource, Citation, VulnItem } from './types/triage';
 
-/** 闭环：顶部轻量视图切换（研判工作台 / 待人工审批 / 正式工单结果） */
-type WorkspaceView = 'workbench' | 'approvals' | 'tickets';
+/** 闭环：顶部轻量视图切换（工作台 / 审批 / 工单 / 效能看板） */
+type WorkspaceView = 'workbench' | 'approvals' | 'tickets' | 'metrics';
 
 const VIEW_TABS: { key: WorkspaceView; label: string }[] = [
   { key: 'workbench', label: '研判工作台' },
   { key: 'approvals', label: '待人工审批' },
   { key: 'tickets', label: '正式工单结果' },
+  { key: 'metrics', label: '效能看板' },
 ];
 
 const ROLE_LABEL: Record<string, string> = {
@@ -133,18 +135,18 @@ function Workspace({ session }: { session: AuthSession }) {
 
   return (
     <div className="flex h-screen flex-col bg-slate-100 text-slate-900">
-      <header className="flex h-11 shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-4">
-        <h1 className="text-sm font-bold tracking-tight">SBOM 合规研判工作台</h1>
-        <span className="text-[11px] text-slate-400">
+      <header className="flex h-11 shrink-0 flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap border-b border-slate-200 bg-white px-3">
+        <h1 className="shrink-0 text-sm font-bold tracking-tight">SBOM 合规研判工作台</h1>
+        <span className="hidden text-[11px] text-slate-400 2xl:block">
           漏洞去噪 · 依赖传染路径 · SSE 流式研判 · PDF 溯源高亮
         </span>
         {/* 闭环：轻量视图切换分段导航（待审琥珀角标 / 工单绿色角标实时计数） */}
-        <nav className="ml-3 flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+        <nav className="ml-1 flex shrink-0 items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
           {VIEW_TABS.map((t) => (
             <button
               key={t.key}
               className={
-                'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ' +
+                'flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ' +
                 (view === t.key
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-500 hover:text-slate-700')
@@ -167,7 +169,7 @@ function Workspace({ session }: { session: AuthSession }) {
         </nav>
         <button
           className={
-            'ml-auto rounded border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ' +
+            'ml-auto shrink-0 whitespace-nowrap rounded border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ' +
             (batchOpen
               ? 'border-sky-300 bg-sky-50 text-sky-700'
               : 'border-slate-300 text-slate-600 hover:bg-slate-100')
@@ -177,7 +179,7 @@ function Workspace({ session }: { session: AuthSession }) {
         >
           批量上传{batchOpen ? ' ▸' : ' ◂'}
         </button>
-        <span className="font-mono text-[10px] text-slate-300">{API_BASE_URL}</span>
+        <span className="hidden font-mono text-[10px] text-slate-300 xl:inline">{API_BASE_URL}</span>
         {/* 身份状态条：仅展示后端 /api/auth/login、/api/auth/me 返回的基础信息 */}
         <div className="flex shrink-0 items-center gap-2 border-l border-slate-200 pl-3">
           <span
@@ -268,6 +270,13 @@ function Workspace({ session }: { session: AuthSession }) {
           <section className="min-w-0 flex-1">
             <ErrorBoundary label="正式工单结果看板">
               <TicketsBoardPanel refreshNonce={refreshNonce} />
+            </ErrorBoundary>
+          </section>
+        )}
+        {view === 'metrics' && (
+          <section className="min-w-0 flex-1">
+            <ErrorBoundary label="研判效能看板">
+              <MetricsDashboardPanel refreshNonce={refreshNonce} />
             </ErrorBoundary>
           </section>
         )}

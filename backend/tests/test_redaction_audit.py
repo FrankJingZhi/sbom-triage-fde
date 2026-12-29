@@ -597,11 +597,16 @@ def test_structured_hitl_proposal_never_persists_plaintext(monkeypatch):
     monkeypatch.setattr(triage_guardrail, "run_structured_triage", fake_runner)
     captured_proposal: dict = {}
 
-    def fake_insert(triage_result, vuln_meta, trigger_reason, proposal):
+    def fake_dispatch(triage_result, vuln_meta, proposal, similarity_score, scope=None):
         captured_proposal.update(proposal)
-        return "approval-day15-mock"
+        return {
+            "outcome": "pending_approval",
+            "approval_id": "approval-day15-mock",
+            "trigger_reason": "high_risk_upgrade_requires_approval",
+        }
 
-    monkeypatch.setattr(triage_sse, "_insert_pending_sync", fake_insert)
+    # 当前 SSE 已统一走双轨分流入口；截获该入口以保持本用例零 DB 写入。
+    monkeypatch.setattr(triage_sse, "_dispatch_sync", fake_dispatch)
 
     async def collect():
         return [

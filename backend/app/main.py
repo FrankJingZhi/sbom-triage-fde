@@ -38,6 +38,7 @@ from app.api.documents import router as documents_router  # noqa: E402
 from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
 from app.api.feedbacks import router as feedbacks_router  # noqa: E402
+from app.api.metrics import router as metrics_router  # noqa: E402
 from app.api.tickets import router as tickets_router  # noqa: E402
 from app.api.triage import router as triage_router  # noqa: E402
 from app.api.vulns import router as vulns_router  # noqa: E402
@@ -88,6 +89,8 @@ app.include_router(compliance_router)
 app.include_router(batch_triage_router)
 # Day 22：误判纠错入库 + .jsonl 离线评测集导出
 app.include_router(feedbacks_router)
+# Day 25：研判效能聚合看板（与四个列表接口同一权限口径）
+app.include_router(metrics_router)
 
 
 @app.get("/health")
