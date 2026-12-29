@@ -34,6 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 from app.api.batch_triage import router as batch_triage_router  # noqa: E402
 from app.api.compliance import router as compliance_router  # noqa: E402
+from app.api.data_import import router as data_import_router  # noqa: E402
 from app.api.documents import router as documents_router  # noqa: E402
 from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
@@ -91,6 +92,8 @@ app.include_router(batch_triage_router)
 app.include_router(feedbacks_router)
 # Day 25：研判效能聚合看板（与四个列表接口同一权限口径）
 app.include_router(metrics_router)
+# 数据导入中心：一键导入演示基线（仅 sec_auditor，分项独立容错）
+app.include_router(data_import_router)
 
 
 @app.get("/health")

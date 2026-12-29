@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ApprovalCenterPanel from './components/ApprovalCenterPanel';
 import BatchUploadPanel from './components/BatchUploadPanel';
+import DataImportModal from './components/DataImportModal';
 import ErrorBoundary from './components/ErrorBoundary';
 import LoginModal from './components/LoginModal';
 import MetricsDashboardPanel from './components/MetricsDashboardPanel';
@@ -43,6 +44,8 @@ function Workspace({ session }: { session: AuthSession }) {
   const [batchOpen, setBatchOpen] = useState<boolean>(
     () => readActiveBatchTask(session.user.tenant_id) !== null,
   );
+  // 数据导入中心弹窗开关（header 按钮与漏洞列表空态快捷入口共用）
+  const [dataImportOpen, setDataImportOpen] = useState(false);
   const nonceRef = useRef(0);
 
   // 闭环：当前视图 + 数据刷新信号（批量完成 / 审批成功 / SSE 落库后自增，
@@ -170,6 +173,18 @@ function Workspace({ session }: { session: AuthSession }) {
         <button
           className={
             'ml-auto shrink-0 whitespace-nowrap rounded border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ' +
+            (dataImportOpen
+              ? 'border-indigo-300 bg-indigo-50 text-indigo-700'
+              : 'border-slate-300 text-slate-600 hover:bg-slate-100')
+          }
+          title="数据导入中心：一键导入演示基线 / 上传合规文档 / 上传 SBOM 报告"
+          onClick={() => setDataImportOpen(true)}
+        >
+          数据导入
+        </button>
+        <button
+          className={
+            'shrink-0 whitespace-nowrap rounded border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ' +
             (batchOpen
               ? 'border-sky-300 bg-sky-50 text-sky-700'
               : 'border-slate-300 text-slate-600 hover:bg-slate-100')
@@ -240,6 +255,7 @@ function Workspace({ session }: { session: AuthSession }) {
                   onSelect={setSelectedVuln}
                   onTriage={handleTriage}
                   refreshNonce={refreshNonce}
+                  onOpenDataImport={() => setDataImportOpen(true)}
                 />
               </ErrorBoundary>
             </section>
@@ -288,6 +304,13 @@ function Workspace({ session }: { session: AuthSession }) {
           </section>
         )}
       </main>
+      {dataImportOpen && (
+        <DataImportModal
+          user={user}
+          onClose={() => setDataImportOpen(false)}
+          onImported={bumpRefresh}
+        />
+      )}
     </div>
   );
 }

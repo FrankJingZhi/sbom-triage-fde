@@ -10,15 +10,35 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import re
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.access import reject_forged_scope_params, resolve_access_scope
 from app.auth import CurrentUser, get_current_user, log_auth_context
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
+from app.services.data_import import ingest_sbom_scan, sync_pkg_registry
+from app.services.sbom_parser import parse_trivy_report
+
+logger = logging.getLogger(__name__)
 
 # Day 12：漏洞查询一律拒绝客户端伪造 tenant_id / classification（403）
 router = APIRouter(
@@ -238,3 +258,121 @@ def list_vulns(
         for row in rows
     ]
     return {"items": items, "total": len(items), "scope_counts": scope_counts}
+
+
+# --- 数据导入中心：POST /api/vulns/ingest（Trivy JSON 仅入库去噪，不耗 LLM） ---
+
+_MAX_SBOM_UPLOAD_BYTES = 50 * 1024 * 1024  # 50MB 硬上限
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+def _sanitize_scan_token(raw: str) -> str:
+    """scan_id 清洗：仅保留字母/数字/._-，其余替换为 '-'（防路径注入）。"""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-.")
+
+
+def _parse_and_ingest(
+    tmp_path: str,
+    scan_id: str,
+    *,
+    tenant_id: str,
+    classification: str,
+    sync_registry: bool,
+) -> dict[str, Any]:
+    """重 IO 同步执行体（run_in_threadpool）：解析 -> 幂等入库 -> 可选 registry 同步。"""
+    parsed = parse_trivy_report(tmp_path)
+    ingest_sbom_scan(
+        scan_id, parsed, tenant_id=tenant_id, classification=classification
+    )
+    registry_synced = 0
+    if sync_registry:
+        with SessionLocal() as session, session.begin():
+            registry_synced = sync_pkg_registry(session)
+    stats = parsed.stats
+    return {
+        "scan_id": scan_id,
+        "tenant_id": tenant_id,
+        "classification": classification,
+        "raw_count": stats.raw_count,
+        "deduped_count": stats.deduped_count,
+        "dep_scope_counts": dict(stats.dep_scope_counts),
+        "registry_synced_count": registry_synced,
+    }
+
+
+@router.post("/ingest")
+async def ingest_sbom_report(
+    request: Request,
+    file: UploadFile = File(..., description="Trivy SBOM JSON 报告（.json，<=50MB）"),
+    scan_id: str | None = Form(default=None, description="可选扫描批次标识"),
+    sync_registry: bool = Form(default=True, description="入库后同步 pkg_registry_index"),
+    current_user: CurrentUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    """上传 Trivy JSON：确定性三分类去噪入库 + 可选离线版本库增量同步。
+
+    tenant_id / classification 由服务端按验签 JWT 裁决（router 级
+    reject_forged_scope_params 已拒绝 query/JSON body 伪造，multipart 字段
+    也不在本接口签名中，绝不读取）：sec_auditor -> shared/public；
+    普通研发 -> current_user.tenant_id / internal_dev。
+    """
+    log_auth_context(current_user, path=request.url.path)
+    scope = resolve_access_scope(current_user)
+    if scope.is_global_auditor:
+        tenant_id, classification = "shared", "public"
+    else:
+        tenant_id, classification = current_user.tenant_id, "internal_dev"
+
+    doc_name = Path(file.filename or "").name
+    if not doc_name or Path(doc_name).suffix.lower() != ".json":
+        raise HTTPException(status_code=422, detail="仅支持 .json 扩展名的 Trivy 报告")
+
+    # scan_id：显式传入则清洗校验；缺省按文件名 stem + UTC 时间戳生成
+    if scan_id is not None and scan_id.strip():
+        resolved_scan_id = _sanitize_scan_token(scan_id.strip())
+        if not resolved_scan_id:
+            raise HTTPException(
+                status_code=422,
+                detail="scan_id 清洗后为空：仅允许字母/数字/._- 字符",
+            )
+    else:
+        stem = _sanitize_scan_token(Path(doc_name).stem) or "sbom-report"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        resolved_scan_id = f"{stem}-{stamp}"
+    resolved_scan_id = resolved_scan_id[:128]
+
+    # 流式落盘临时文件（tempfile，不落仓库）：非空 + 50MB 硬上限
+    with tempfile.TemporaryDirectory(prefix="sbom-ingest-") as tmp_dir:
+        tmp_path = Path(tmp_dir) / "report.json"
+        written = 0
+        with tmp_path.open("wb") as out:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > _MAX_SBOM_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413, detail="文件超过 50MB 上限，已拒绝"
+                    )
+                out.write(chunk)
+        if written == 0:
+            raise HTTPException(status_code=422, detail="上传文件为空")
+        try:
+            return await run_in_threadpool(
+                _parse_and_ingest,
+                str(tmp_path),
+                resolved_scan_id,
+                tenant_id=tenant_id,
+                classification=classification,
+                sync_registry=sync_registry,
+            )
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=422, detail=f"非法 JSON：{exc.msg}（line {exc.lineno}）"
+            ) from exc
+        except UnicodeDecodeError:
+            raise HTTPException(
+                status_code=422, detail="报告文件必须为 UTF-8 编码"
+            ) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc

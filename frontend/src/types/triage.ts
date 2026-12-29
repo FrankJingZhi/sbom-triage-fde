@@ -516,3 +516,49 @@ export interface UploadTaskStatusResponse {
   stale_seconds: number | null;
   stale_reason: string | null;
 }
+
+/** ===== 数据导入中心（对齐 backend/app/api/data_import.py / vulns.py / compliance.py） ===== */
+
+/** 一键导入四分项开关（默认前三 true，internal_0day 可选默认 false） */
+export interface DataImportModules {
+  sbom_baseline: boolean;
+  day18_tickets: boolean;
+  compliance_policies: boolean;
+  internal_0day: boolean;
+}
+
+export type DataImportModuleKey = keyof DataImportModules;
+
+/** 单分项执行结果：ok / skipped / error + 入库数量明细 + 耗时 */
+export interface DataImportModuleResult {
+  status: 'ok' | 'skipped' | 'error';
+  detail: string;
+  counts: Record<string, number>;
+  elapsed_ms: number;
+}
+
+/** POST /api/data-import/bootstrap-demo 200 响应体 */
+export interface BootstrapDemoResponse {
+  modules: Record<DataImportModuleKey, DataImportModuleResult>;
+  total_elapsed_ms: number;
+}
+
+/** POST /api/compliance/ingest 200 响应体（复用既有合规入库路由） */
+export interface ComplianceIngestResponse {
+  doc_name: string;
+  tenant_id: string;
+  classification: string;
+  parents: number;
+  children: number;
+}
+
+/** POST /api/vulns/ingest 200 响应体（解析统计摘要，tenant/密级由后端裁决） */
+export interface SbomIngestResponse {
+  scan_id: string;
+  tenant_id: string;
+  classification: string;
+  raw_count: number;
+  deduped_count: number;
+  dep_scope_counts: ScopeCounts;
+  registry_synced_count: number;
+}

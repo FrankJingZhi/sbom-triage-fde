@@ -1,4 +1,7 @@
 import type {
+  BootstrapDemoResponse,
+  ComplianceIngestResponse,
+  DataImportModules,
   DepScope,
   FeedbackCreatePayload,
   FeedbackFilters,
@@ -9,6 +12,7 @@ import type {
   HitlApprovePayload,
   HitlApproveResponse,
   MetricsSummary,
+  SbomIngestResponse,
   TicketFilters,
   TicketListResponse,
   TriageErrorKind,
@@ -426,4 +430,87 @@ export async function fetchUploadTaskStatus(
     throw new UploadApiError(await readErrorDetail(res), res.status);
   }
   return (await res.json()) as UploadTaskStatusResponse;
+}
+
+/** ===== 数据导入中心：一键初始化 + 合规文档 / SBOM 报告上传 =====
+ *  错误统一 UploadApiError（保留 status 与后端 detail 原文），
+ *  403/409/413/422 由弹窗内联展示；401 由 authFetch 全局拦截。 */
+
+/** POST /api/data-import/bootstrap-demo：仅 sec_auditor（非审计员 403）；
+ *  并发重复触发 409（单实例防重锁）。 */
+export async function bootstrapDemo(
+  modules: DataImportModules,
+): Promise<BootstrapDemoResponse> {
+  let res: Response;
+  try {
+    res = await authFetch(API_BASE_URL + '/api/data-import/bootstrap-demo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modules }),
+    });
+  } catch (err) {
+    throw new Error(
+      '网络请求失败，无法连接后端：' + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  return (await res.json()) as BootstrapDemoResponse;
+}
+
+/** POST /api/compliance/ingest（复用既有路由）：multipart file + classification
+ *  + tenant_id（该路由允许且需要这两个 Form 字段，越权由后端 403 裁决）。 */
+export async function ingestComplianceDoc(
+  file: File,
+  classification: string,
+  tenantId: string,
+): Promise<ComplianceIngestResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('classification', classification);
+  form.append('tenant_id', tenantId);
+  let res: Response;
+  try {
+    res = await authFetch(API_BASE_URL + '/api/compliance/ingest', {
+      method: 'POST',
+      body: form,
+    });
+  } catch (err) {
+    throw new Error(
+      '网络请求失败，无法连接后端：' + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  return (await res.json()) as ComplianceIngestResponse;
+}
+
+/** POST /api/vulns/ingest：Trivy JSON 仅入库去噪 + 可选 registry 同步。
+ *  绝不传 tenant_id / classification（router 级 reject_forged_scope_params，
+ *  伪造一律 403），身份由后端按验签 JWT 裁决。 */
+export async function ingestSbomReport(
+  file: File,
+  options?: { scanId?: string; syncRegistry?: boolean },
+): Promise<SbomIngestResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  if (options?.scanId) form.append('scan_id', options.scanId);
+  form.append('sync_registry', String(options?.syncRegistry ?? true));
+  let res: Response;
+  try {
+    res = await authFetch(API_BASE_URL + '/api/vulns/ingest', {
+      method: 'POST',
+      body: form,
+    });
+  } catch (err) {
+    throw new Error(
+      '网络请求失败，无法连接后端：' + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  return (await res.json()) as SbomIngestResponse;
 }

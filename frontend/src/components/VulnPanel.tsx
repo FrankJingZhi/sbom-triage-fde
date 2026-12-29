@@ -14,6 +14,8 @@ interface VulnPanelProps {
   onTriage: (vuln: VulnItem) => void;
   /** 闭环：父级刷新信号（批量研判完成 / 人工审批成功后自增，触发列表重拉） */
   refreshNonce?: number;
+  /** 数据导入中心：漏洞列表为空时的快捷入口（可选，未传则不渲染按钮） */
+  onOpenDataImport?: () => void;
 }
 
 type ScopeTab = 'all' | DepScope;
@@ -108,7 +110,13 @@ function ChainView({ vuln }: { vuln: VulnItem }) {
 }
 
 /** 中栏：SBOM 漏洞列表 + 去噪统计 + 依赖传染路径 + 闭环工作流状态分流 */
-export default function VulnPanel({ selectedId, onSelect, onTriage, refreshNonce = 0 }: VulnPanelProps) {
+export default function VulnPanel({
+  selectedId,
+  onSelect,
+  onTriage,
+  refreshNonce = 0,
+  onOpenDataImport,
+}: VulnPanelProps) {
   const [tab, setTab] = useState<ScopeTab>('all');
   // 闭环：处理状态筛选，默认「待处理」（workflow_filter=todo）
   const [workflowTab, setWorkflowTab] = useState<WorkflowFilter>('todo');
@@ -213,6 +221,17 @@ export default function VulnPanel({ selectedId, onSelect, onTriage, refreshNonce
         {error && <div className="p-4 text-center text-xs text-rose-500">{error}</div>}
         {!loading && !error && data?.items.length === 0 && (
           <div className="p-4 text-center text-xs text-slate-400">该筛选条件下暂无漏洞</div>
+        )}
+        {!loading && !error && data?.total === 0 && onOpenDataImport && (
+          <div className="px-4 pb-4 text-center">
+            <button
+              className="rounded bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-500"
+              title="一键导入演示基线数据，或上传合规文档 / SBOM 扫描报告"
+              onClick={onOpenDataImport}
+            >
+              打开数据导入中心
+            </button>
+          </div>
         )}
         {data?.items.map((vuln) => {
           const scope = vuln.dep_scope;
