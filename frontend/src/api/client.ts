@@ -12,6 +12,9 @@ import type {
   HitlApprovePayload,
   HitlApproveResponse,
   MetricsSummary,
+  RepoScanRequest,
+  RepoScanStatusResponse,
+  RepoScanSubmitResponse,
   SbomIngestResponse,
   TicketFilters,
   TicketListResponse,
@@ -513,4 +516,97 @@ export async function ingestSbomReport(
     throw new UploadApiError(await readErrorDetail(res), res.status);
   }
   return (await res.json()) as SbomIngestResponse;
+}
+
+/** POST /api/scans/repo：身份字段由后端从 JWT 提取，前端只传扫描参数。 */
+export async function submitRepoScan(
+  payload: RepoScanRequest,
+): Promise<RepoScanSubmitResponse> {
+  let res: Response;
+  try {
+    res = await authFetch(API_BASE_URL + '/api/scans/repo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    throw new Error(
+      '网络请求失败，无法连接后端：' + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  return (await res.json()) as RepoScanSubmitResponse;
+}
+
+/** GET /api/scans/{taskId}：轮询 Redis/Celery 合并进度。 */
+export async function fetchRepoScanStatus(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<RepoScanStatusResponse> {
+  let res: Response;
+  try {
+    res = await authFetch(
+      API_BASE_URL + '/api/scans/' + encodeURIComponent(taskId),
+      { signal },
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Error(
+      '网络请求失败（可能处于离线状态）：' +
+        (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  return (await res.json()) as RepoScanStatusResponse;
+}
+
+function repoReportFilename(disposition: string, fallback: string): string {
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1]?.trim();
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded.replace(/^"|"$/g, ''));
+    } catch {
+      // 非法编码时回退普通 filename / 调用方文件名。
+    }
+  }
+  return /filename="?([^";]+)"?/i.exec(disposition)?.[1]?.trim() || fallback;
+}
+
+/** 带 Authorization 下载 Trivy JSON，并通过浏览器 Blob 落盘。 */
+export async function downloadRepoScanReport(
+  taskId: string,
+  fallbackFilename?: string,
+): Promise<string> {
+  let res: Response;
+  try {
+    res = await authFetch(
+      API_BASE_URL + '/api/scans/' + encodeURIComponent(taskId) + '/report',
+    );
+  } catch (err) {
+    throw new Error(
+      '网络请求失败，无法下载报告：' + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!res.ok) {
+    throw new UploadApiError(await readErrorDetail(res), res.status);
+  }
+  const fallback = fallbackFilename?.trim() || taskId + '.json';
+  const filename = repoReportFilename(
+    res.headers.get('Content-Disposition') ?? '',
+    fallback,
+  );
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  return filename;
 }

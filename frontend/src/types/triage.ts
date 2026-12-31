@@ -517,6 +517,95 @@ export interface UploadTaskStatusResponse {
   stale_reason: string | null;
 }
 
+/** ===== Git 仓库 Trivy 在线扫描（/api/scans） ===== */
+
+export interface RepoScanRequest {
+  repo_url: string;
+  ref?: string | null;
+  scan_id?: string | null;
+  auto_ingest?: boolean;
+  sync_registry?: boolean;
+  git_token?: string | null;
+  git_username?: string | null;
+}
+
+export interface RepoScanSubmitResponse {
+  task_id: string;
+  scan_id: string;
+  repo_url: string;
+  ref: string | null;
+  status: 'QUEUED';
+  stage: 'queued';
+  poll_url: string;
+  report_url: string;
+}
+
+export type RepoScanStage =
+  | 'queued'
+  | 'cloning'
+  | 'scanning'
+  | 'ingesting'
+  | 'completed'
+  | 'failed';
+
+export interface RepoScanVulnSummary {
+  target_count: number;
+  package_count: number;
+  raw_count: number;
+  deduped_count: number;
+  dep_scope_counts: ScopeCounts;
+  severity_counts: Record<string, number>;
+  ingested: boolean;
+  ingest_note: string;
+  registry_synced_count: number;
+  tenant_id: string;
+  classification: string;
+}
+
+export interface RepoScanProgress {
+  task_id: string;
+  tenant_id: string;
+  repo_url: string;
+  ref: string | null;
+  scan_id: string;
+  auto_ingest: boolean;
+  sync_registry: boolean;
+  status: UploadTaskStatus | 'REVOKED';
+  stage: RepoScanStage;
+  stage_label: string;
+  percent: number;
+  report_ready: boolean;
+  report_filename: string | null;
+  report_size_bytes: number | null;
+  vuln_summary: RepoScanVulnSummary | null;
+  error: string | null;
+  updated_at: string;
+}
+
+export interface RepoScanResult {
+  task_id: string;
+  scan_id: string;
+  status: 'COMPLETED' | 'FAILED';
+  report_ready: boolean;
+  report_filename?: string;
+  report_size_bytes?: number;
+  vuln_summary?: RepoScanVulnSummary;
+  error?: string;
+}
+
+export interface RepoScanStatusResponse {
+  task_id: string;
+  status: UploadTaskStatus | 'REVOKED';
+  celery_status: string;
+  progress: RepoScanProgress | null;
+  result: RepoScanResult | null;
+  error: string | null;
+  is_stale: boolean;
+  stale_seconds: number | null;
+  stale_reason: string | null;
+  report_download_url: string | null;
+}
+
 /** ===== 数据导入中心（对齐 backend/app/api/data_import.py / vulns.py / compliance.py） ===== */
 
 /** 一键导入四分项开关（默认前三 true，internal_0day 可选默认 false） */

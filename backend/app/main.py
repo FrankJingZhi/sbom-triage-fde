@@ -40,6 +40,7 @@ from app.auth import router as auth_router  # noqa: E402
 from app.api.hitl import router as hitl_router  # noqa: E402
 from app.api.feedbacks import router as feedbacks_router  # noqa: E402
 from app.api.metrics import router as metrics_router  # noqa: E402
+from app.api.repo_scans import router as repo_scans_router  # noqa: E402
 from app.api.tickets import router as tickets_router  # noqa: E402
 from app.api.triage import router as triage_router  # noqa: E402
 from app.api.vulns import router as vulns_router  # noqa: E402
@@ -92,6 +93,8 @@ app.include_router(batch_triage_router)
 app.include_router(feedbacks_router)
 # Day 25：研判效能聚合看板（与四个列表接口同一权限口径）
 app.include_router(metrics_router)
+# Git 仓库 Trivy 在线扫描、进度查询与 JSON 报告下载
+app.include_router(repo_scans_router)
 # 数据导入中心：一键导入演示基线（仅 sec_auditor，分项独立容错）
 app.include_router(data_import_router)
 

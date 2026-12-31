@@ -38,7 +38,7 @@ celery_app = Celery(
     broker=REDIS_URL,
     backend=REDIS_URL,
     # 自动发现并注册 sbom_triage 任务模块
-    include=["app.tasks.sbom_triage"],
+    include=["app.tasks.sbom_triage", "app.tasks.repo_scan"],
 )
 
 celery_app.conf.update(

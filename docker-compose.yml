@@ -11,6 +11,13 @@ x-backend-environment: &backend-environment
   LANGFUSE_HOST: http://langfuse:3000
   UPLOAD_TMP_DIR: /shared/uploads
   COMPLIANCE_DATA_DIR: /app/data
+  TRIVY_CACHE_DIR: /root/.cache/trivy
+  TRIVY_ALLOWED_INTERNAL_HOSTS: "${TRIVY_ALLOWED_INTERNAL_HOSTS:-}"
+  TRIVY_ALLOW_HTTP_GIT: "${TRIVY_ALLOW_HTTP_GIT:-false}"
+  # 兼容 macOS Docker Desktop TUN 代理 Fake-IP DNS；生产环境可设为 false 关闭。
+  TRIVY_ALLOW_FAKE_IP_DNS: "${TRIVY_ALLOW_FAKE_IP_DNS:-true}"
+  TRIVY_SKIP_DB_UPDATE: "${TRIVY_SKIP_DB_UPDATE:-false}"
+  TRIVY_OFFLINE_SCAN: "${TRIVY_OFFLINE_SCAN:-false}"
 
 # Day 1 基础设施：PostgreSQL 16 + pgvector
 # 首次启动时自动执行 backend/db/init.sql 建表（仅数据卷为空时触发）
@@ -66,6 +73,7 @@ services:
     environment: *backend-environment
     volumes:
       - sbom_uploads:/shared/uploads
+      - trivy_cache:/root/.cache/trivy
       - ./data:/app/data:ro
     depends_on:
       db:
@@ -89,6 +97,7 @@ services:
     environment: *backend-environment
     volumes:
       - sbom_uploads:/shared/uploads
+      - trivy_cache:/root/.cache/trivy
     depends_on:
       db:
         condition: service_healthy
@@ -180,4 +189,5 @@ volumes:
   pgdata:
   redisdata:
   sbom_uploads:
+  trivy_cache:
   langfuse_pgdata:

@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   bootstrapDemo,
+  downloadRepoScanReport,
+  fetchRepoScanStatus,
   ingestComplianceDoc,
   ingestSbomReport,
+  submitRepoScan,
   UploadApiError,
 } from '../api/client'
 import type { AuthUser } from '../lib/auth'
@@ -11,6 +14,8 @@ import type {
   ComplianceIngestResponse,
   DataImportModuleKey,
   DataImportModules,
+  RepoScanStatusResponse,
+  RepoScanSubmitResponse,
   SbomIngestResponse,
 } from '../types/triage'
 
@@ -78,6 +83,34 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+function isRepoScanTerminal(status: string | undefined): boolean {
+  return ['COMPLETED', 'FAILED', 'FAILURE', 'REVOKED'].includes(status ?? '')
+}
+
+function readRepoScanTask(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeRepoScanTask(key: string, taskId: string): void {
+  try {
+    localStorage.setItem(key, taskId)
+  } catch {
+    // Storage 不可用时仅失去关闭重开续接能力，不影响当前轮询。
+  }
+}
+
+function removeRepoScanTask(key: string, taskId: string): void {
+  try {
+    if (localStorage.getItem(key) === taskId) localStorage.removeItem(key)
+  } catch {
+    // 隐私模式下 Storage 不可读时无需额外处理。
+  }
+}
+
 interface DataImportModalProps {
   user: AuthUser
   onClose: () => void
@@ -116,7 +149,128 @@ export default function DataImportModal({ user, onClose, onImported }: DataImpor
   const [sbomError, setSbomError] = useState<string | null>(null)
   const [sbomResult, setSbomResult] = useState<SbomIngestResponse | null>(null)
 
-  const anyBusy = bootRunning || docUploading || sbomUploading
+  // --- Git 仓库在线扫描（后台轮询不阻塞弹窗关闭） ---
+  const repoScanStorageKey = `sbom_repo_scan_task:${user.tenant_id}`
+  const repoScanNotifiedStorageKey = `sbom_repo_scan_notified:${user.tenant_id}`
+  const [repoUrl, setRepoUrl] = useState('')
+  const [repoRef, setRepoRef] = useState('')
+  const [repoScanId, setRepoScanId] = useState('')
+  const [repoGitToken, setRepoGitToken] = useState('')
+  const [repoGitUsername, setRepoGitUsername] = useState('')
+  const [repoAutoIngest, setRepoAutoIngest] = useState(true)
+  const [repoSyncRegistry, setRepoSyncRegistry] = useState(true)
+  const [scanSubmitting, setScanSubmitting] = useState(false)
+  const [repoScanTaskId, setRepoScanTaskId] = useState<string | null>(() =>
+    readRepoScanTask(repoScanStorageKey),
+  )
+  const [repoScanSubmission, setRepoScanSubmission] =
+    useState<RepoScanSubmitResponse | null>(null)
+  const [repoScanStatus, setRepoScanStatus] = useState<RepoScanStatusResponse | null>(null)
+  const [repoScanError, setRepoScanError] = useState<string | null>(null)
+  const [repoScanDownloading, setRepoScanDownloading] = useState(false)
+  const [repoScanDownloaded, setRepoScanDownloaded] = useState<string | null>(null)
+  const repoScanAbortRef = useRef<AbortController | null>(null)
+  const repoScanStorageKeyRef = useRef(repoScanStorageKey)
+  const onImportedRef = useRef(onImported)
+  repoScanStorageKeyRef.current = repoScanStorageKey
+
+  useEffect(() => {
+    onImportedRef.current = onImported
+  }, [onImported])
+
+  useEffect(() => {
+    repoScanAbortRef.current?.abort()
+    repoScanAbortRef.current = null
+    setRepoScanTaskId(readRepoScanTask(repoScanStorageKey))
+    setRepoScanSubmission(null)
+    setRepoScanStatus(null)
+    setRepoScanError(null)
+    setRepoGitToken('')
+    setRepoScanDownloaded(null)
+    setRepoScanDownloading(false)
+  }, [repoScanStorageKey])
+
+  useEffect(() => {
+    if (!repoScanTaskId) return
+    const taskId = repoScanTaskId
+    const storageKey = repoScanStorageKey
+    const notifiedStorageKey = repoScanNotifiedStorageKey
+    const controller = new AbortController()
+    repoScanAbortRef.current = controller
+    let disposed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    const poll = async () => {
+      try {
+        const next = await fetchRepoScanStatus(taskId, controller.signal)
+        if (
+          disposed ||
+          controller.signal.aborted ||
+          repoScanStorageKeyRef.current !== storageKey
+        ) {
+          return
+        }
+        setRepoScanStatus(next)
+        setRepoScanError(null)
+        const summary = next.progress?.vuln_summary ?? next.result?.vuln_summary
+        if (
+          next.status === 'COMPLETED' &&
+          summary?.ingested &&
+          readRepoScanTask(notifiedStorageKey) !== taskId
+        ) {
+          writeRepoScanTask(notifiedStorageKey, taskId)
+          onImportedRef.current()
+        }
+        if (!isRepoScanTerminal(next.status)) {
+          timer = setTimeout(() => void poll(), 2000)
+        }
+      } catch (err) {
+        if (
+          disposed ||
+          controller.signal.aborted ||
+          repoScanStorageKeyRef.current !== storageKey
+        ) {
+          return
+        }
+        const staleTask =
+          err instanceof UploadApiError && (err.status === 403 || err.status === 404)
+        if (staleTask) {
+          removeRepoScanTask(storageKey, taskId)
+          removeRepoScanTask(notifiedStorageKey, taskId)
+          setRepoScanTaskId(null)
+          setRepoScanSubmission(null)
+          setRepoScanStatus(null)
+        }
+        setRepoScanError(errorText(err))
+        if (!staleTask) timer = setTimeout(() => void poll(), 2000)
+      }
+    }
+
+    void poll()
+    return () => {
+      disposed = true
+      if (timer !== undefined) clearTimeout(timer)
+      controller.abort()
+      if (repoScanAbortRef.current === controller) repoScanAbortRef.current = null
+    }
+  }, [repoScanNotifiedStorageKey, repoScanStorageKey, repoScanTaskId])
+
+  const repoScanActive = Boolean(
+    repoScanTaskId && !isRepoScanTerminal(repoScanStatus?.status),
+  )
+  const repoScanFormLocked = scanSubmitting || repoScanActive
+  const anyBusy = bootRunning || docUploading || sbomUploading || scanSubmitting
+  const repoScanSummary =
+    repoScanStatus?.progress?.vuln_summary ?? repoScanStatus?.result?.vuln_summary ?? null
+  const repoScanPercent =
+    repoScanStatus?.progress?.percent ?? (isRepoScanTerminal(repoScanStatus?.status) ? 100 : 0)
+  const repoScanStageLabel =
+    repoScanStatus?.progress?.stage_label ??
+    (repoScanStatus?.status === 'COMPLETED'
+      ? '仓库扫描完成'
+      : repoScanStatus?.status === 'FAILED'
+        ? '仓库扫描失败'
+        : '正在获取扫描进度…')
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -236,6 +390,73 @@ export default function DataImportModal({ user, onClose, onImported }: DataImpor
     }
   }
 
+  const handleRepoScanSubmit = async () => {
+    if (!repoUrl.trim() || repoScanFormLocked) return
+    const submittedStorageKey = repoScanStorageKey
+    const gitToken = repoGitToken.trim()
+    const gitUsername = repoGitUsername.trim()
+    setScanSubmitting(true)
+    setRepoScanError(null)
+    setRepoScanDownloaded(null)
+    try {
+      const res = await submitRepoScan({
+        repo_url: repoUrl.trim(),
+        ref: repoRef.trim() || undefined,
+        scan_id: repoScanId.trim() || undefined,
+        auto_ingest: repoAutoIngest,
+        sync_registry: repoAutoIngest && repoSyncRegistry,
+        git_token: gitToken || undefined,
+        git_username: gitToken && gitUsername ? gitUsername : undefined,
+      })
+      setRepoGitToken('')
+      writeRepoScanTask(submittedStorageKey, res.task_id)
+      if (repoScanStorageKeyRef.current !== submittedStorageKey) return
+      setRepoScanStatus(null)
+      setRepoScanSubmission(res)
+      setRepoScanTaskId(res.task_id)
+    } catch (err) {
+      setRepoScanError(errorText(err))
+    } finally {
+      setScanSubmitting(false)
+    }
+  }
+
+  const handleRepoScanDownload = async () => {
+    if (!repoScanTaskId || repoScanDownloading) return
+    setRepoScanDownloading(true)
+    setRepoScanError(null)
+    setRepoScanDownloaded(null)
+    try {
+      const filename = await downloadRepoScanReport(
+        repoScanTaskId,
+        repoScanStatus?.progress?.report_filename ??
+          repoScanStatus?.result?.report_filename ??
+          undefined,
+      )
+      setRepoScanDownloaded(filename)
+    } catch (err) {
+      setRepoScanError(errorText(err))
+    } finally {
+      setRepoScanDownloading(false)
+    }
+  }
+
+  const clearRepoScanTracking = () => {
+    const taskId = repoScanTaskId
+    repoScanAbortRef.current?.abort()
+    repoScanAbortRef.current = null
+    if (taskId) {
+      removeRepoScanTask(repoScanStorageKey, taskId)
+      removeRepoScanTask(repoScanNotifiedStorageKey, taskId)
+    }
+    setRepoScanTaskId(null)
+    setRepoScanStatus(null)
+    setRepoScanSubmission(null)
+    setRepoScanError(null)
+    setRepoScanDownloaded(null)
+    setRepoScanDownloading(false)
+  }
+
   return (
     <div
       className='fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4'
@@ -252,7 +473,9 @@ export default function DataImportModal({ user, onClose, onImported }: DataImpor
           <div className='flex items-center gap-2'>
             <span className='text-sm font-bold text-slate-800'>⇪ 数据导入中心</span>
             <span className='rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600'>
-              {isAuditor ? '演示基线 · 合规文档 · SBOM 报告' : '合规文档 · SBOM 报告'}
+              {isAuditor
+                ? '演示基线 · 合规文档 · SBOM 报告 · 仓库扫描'
+                : '合规文档 · SBOM 报告 · 仓库扫描'}
             </span>
             <button
               className='ml-auto rounded px-2 py-0.5 text-[12px] text-slate-400 hover:bg-slate-100 hover:text-slate-600 disabled:opacity-40'
@@ -546,6 +769,234 @@ export default function DataImportModal({ user, onClose, onImported }: DataImpor
                   runtime_transitive={sbomResult.dep_scope_counts.runtime_transitive} ·
                   dev_only={sbomResult.dep_scope_counts.dev_only}
                 </div>
+              </div>
+            )}
+          </section>
+
+          {/* ===== 分区四：Git 仓库在线扫描（后台任务可关闭弹窗续接） ===== */}
+          <section className='rounded-lg border border-slate-200 px-3 py-2.5'>
+            <div className='text-xs font-bold text-slate-700'>
+              在线扫描 Git 仓库（Trivy 生成 JSON 并可选入库）
+            </div>
+            <div className='mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2'>
+              <label className='block sm:col-span-2'>
+                <span className='text-[10px] font-semibold text-slate-400'>
+                  仓库 HTTPS URL（必填）
+                </span>
+                <input
+                  type='url'
+                  required
+                  className='mt-1 w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-[12px] focus:border-indigo-400 focus:outline-none disabled:bg-slate-50'
+                  placeholder='https://github.com/owner/repo 或 https://gitlab.example.com/group/repo'
+                  value={repoUrl}
+                  disabled={repoScanFormLocked}
+                  onChange={(e) => setRepoUrl(e.target.value)}
+                />
+              </label>
+              <label className='block'>
+                <span className='text-[10px] font-semibold text-slate-400'>
+                  分支 / Tag（选填）
+                </span>
+                <input
+                  className='mt-1 w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-[12px] focus:border-indigo-400 focus:outline-none disabled:bg-slate-50'
+                  placeholder='main'
+                  value={repoRef}
+                  disabled={repoScanFormLocked}
+                  onChange={(e) => setRepoRef(e.target.value)}
+                />
+              </label>
+              <label className='block'>
+                <span className='text-[10px] font-semibold text-slate-400'>
+                  scan_id（选填）
+                </span>
+                <input
+                  className='mt-1 w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-[12px] focus:border-indigo-400 focus:outline-none disabled:bg-slate-50'
+                  placeholder='缺省按仓库与 ref 生成'
+                  value={repoScanId}
+                  disabled={repoScanFormLocked}
+                  onChange={(e) => setRepoScanId(e.target.value)}
+                />
+              </label>
+              <label className='block'>
+                <span className='text-[10px] font-semibold text-slate-400'>
+                  私有仓库 Access Token（选填）
+                </span>
+                <input
+                  type='password'
+                  autoComplete='off'
+                  className='mt-1 w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-[12px] focus:border-indigo-400 focus:outline-none disabled:bg-slate-50'
+                  placeholder='GitLab/GitHub PAT'
+                  value={repoGitToken}
+                  disabled={repoScanFormLocked}
+                  onChange={(e) => setRepoGitToken(e.target.value)}
+                />
+                <span className='mt-1 block text-[10px] leading-4 text-slate-400'>
+                  GitLab/GitHub PAT，仅用于本次克隆，不落库不存浏览器
+                </span>
+              </label>
+              <label className='block'>
+                <span className='text-[10px] font-semibold text-slate-400'>
+                  用户名（选填）
+                </span>
+                <input
+                  autoComplete='off'
+                  className='mt-1 w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-[12px] focus:border-indigo-400 focus:outline-none disabled:bg-slate-50'
+                  placeholder='oauth2'
+                  value={repoGitUsername}
+                  disabled={repoScanFormLocked}
+                  onChange={(e) => setRepoGitUsername(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className='mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5'>
+              <label className='flex items-center gap-1.5 text-[11px] text-slate-600'>
+                <input
+                  type='checkbox'
+                  className='accent-indigo-600'
+                  checked={repoAutoIngest}
+                  disabled={repoScanFormLocked}
+                  onChange={(e) => setRepoAutoIngest(e.target.checked)}
+                />
+                扫描后自动入库
+              </label>
+              <label className='flex items-center gap-1.5 text-[11px] text-slate-600'>
+                <input
+                  type='checkbox'
+                  className='accent-indigo-600'
+                  checked={repoSyncRegistry}
+                  disabled={repoScanFormLocked || !repoAutoIngest}
+                  onChange={(e) => setRepoSyncRegistry(e.target.checked)}
+                />
+                同步离线版本库
+              </label>
+              <button
+                className='ml-auto rounded bg-indigo-600 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-40'
+                disabled={!repoUrl.trim() || repoScanFormLocked}
+                onClick={() => void handleRepoScanSubmit()}
+              >
+                {scanSubmitting
+                  ? '提交中…'
+                  : repoScanActive
+                    ? '扫描进行中…'
+                    : '开始仓库扫描'}
+              </button>
+            </div>
+
+            {repoScanTaskId && (
+              <div className='mt-3' role='status'>
+                <div className='flex items-center gap-2 text-[11px] text-slate-600'>
+                  <span className='min-w-0 flex-1 break-words'>
+                    {repoScanStageLabel}
+                  </span>
+                  <span className='shrink-0 tabular-nums'>
+                    {repoScanPercent}%
+                  </span>
+                </div>
+                <div
+                  className='mt-1 h-1.5 overflow-hidden rounded bg-slate-100'
+                  role='progressbar'
+                  aria-label='仓库扫描进度'
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={repoScanPercent}
+                >
+                  <div
+                    className='h-full rounded bg-indigo-500 transition-[width]'
+                    style={{ width: `${repoScanPercent}%` }}
+                  />
+                </div>
+                <div className='mt-1 flex items-center gap-2'>
+                  <span className='min-w-0 flex-1 break-all font-mono text-[10px] text-slate-400'>
+                    task_id={repoScanTaskId}
+                  </span>
+                  <button
+                    className='shrink-0 rounded border border-slate-300 px-2 py-0.5 text-[10px] font-semibold text-slate-500 hover:bg-slate-100 disabled:opacity-40'
+                    disabled={scanSubmitting}
+                    onClick={clearRepoScanTracking}
+                  >
+                    清除记录
+                  </button>
+                </div>
+                {repoScanStatus?.is_stale && (
+                  <div className='mt-2 flex items-center gap-2 rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] leading-4 text-amber-800'>
+                    <span className='min-w-0 flex-1'>
+                      {repoScanStatus.stale_reason ?? '扫描进度心跳超时，请稍后重试'}
+                    </span>
+                    <button
+                      className='shrink-0 rounded border border-amber-400 px-2 py-1 font-semibold hover:bg-amber-100 disabled:opacity-40'
+                      disabled={scanSubmitting}
+                      onClick={clearRepoScanTracking}
+                    >
+                      放弃跟踪并重试
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {repoScanStatus?.status === 'COMPLETED' && (
+              <div className='mt-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-[11px] leading-5 text-emerald-800'>
+                <div className='font-bold'>
+                  ✓ 扫描完成 scan_id=
+                  {repoScanStatus.progress?.scan_id ??
+                    repoScanStatus.result?.scan_id ??
+                    repoScanSubmission?.scan_id ??
+                    '-'}
+                </div>
+                {repoScanSummary && (
+                  <>
+                    <div className='mt-0.5'>
+                      Target {repoScanSummary.target_count} · Package{' '}
+                      {repoScanSummary.package_count} · 原始漏洞 {repoScanSummary.raw_count}{' '}
+                      条 → 去噪后 {repoScanSummary.deduped_count} 条
+                    </div>
+                    <div className='mt-0.5 font-mono text-[10px]'>
+                      runtime_direct=
+                      {repoScanSummary.dep_scope_counts.runtime_direct} ·
+                      runtime_transitive=
+                      {repoScanSummary.dep_scope_counts.runtime_transitive} · dev_only=
+                      {repoScanSummary.dep_scope_counts.dev_only}
+                    </div>
+                    <div className='mt-0.5'>
+                      {repoScanSummary.ingest_note}
+                      {repoScanSummary.ingested &&
+                        ` · 版本库新增 ${repoScanSummary.registry_synced_count} 行`}
+                    </div>
+                  </>
+                )}
+                {repoScanStatus.report_download_url && (
+                  <button
+                    className='mt-2 rounded bg-emerald-700 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-emerald-600 disabled:opacity-40'
+                    disabled={repoScanDownloading}
+                    onClick={() => void handleRepoScanDownload()}
+                  >
+                    {repoScanDownloading ? '下载中…' : '下载 Trivy JSON 报告'}
+                  </button>
+                )}
+                {repoScanDownloaded && (
+                  <div className='mt-1 text-[10px]'>已下载 {repoScanDownloaded}</div>
+                )}
+              </div>
+            )}
+
+            {repoScanStatus &&
+              ['FAILED', 'FAILURE', 'REVOKED'].includes(repoScanStatus.status) && (
+                <div
+                  className='mt-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] leading-5 text-rose-800'
+                  role='alert'
+                >
+                  <div className='font-bold'>仓库扫描失败</div>
+                  <div className='mt-0.5 break-words'>
+                    {repoScanStatus.error ?? repoScanStatus.progress?.error ?? '未知错误'}
+                  </div>
+                </div>
+              )}
+            {repoScanError && (
+              <div
+                className='mt-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] leading-5 text-rose-800'
+                role='alert'
+              >
+                {repoScanError}
               </div>
             )}
           </section>
